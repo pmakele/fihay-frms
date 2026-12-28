@@ -886,7 +886,7 @@ def login_submit(request: Request, email: str = Form(...), password: str = Form(
 
 
 # -------------------- Account recovery --------------------
-RESET_MESSAGE = "If this email belongs to an active account, and email recovery is enabled, you will receive a one-time reset link. If you need help, contact FiHay support."
+RESET_MESSAGE = "If this email belongs to an active account, and email recovery is enabled, you will receive a one-time recovery code. If you need help, contact FiHay support."
 RESET_ERROR = "This recovery link or code is invalid, expired, or already used. Request a new one."
 RECOVERY_LOGGER = logging.getLogger("fihay.recovery")
 
@@ -908,15 +908,16 @@ def request_reset_email(email: str):
             if len(recent) >= 3 or (recent and recent[0].created_at > now - timedelta(minutes=3)):
                 return
             raw = secrets.token_urlsafe(32)
-            link = recovery_url(raw)
+            link = recovery_url(raw).split('#', 1)[0]
             db.add(PasswordResetToken(user_id=user.id, token_digest=token_digest(raw),
                 credential_version=credential_version(user.password_hash), created_at=now,
                 expires_at=now + timedelta(minutes=30)))
             address = user.email
             db.commit()
         send_email(address, "FiHay Farm Manager – password recovery",
-            "A password reset was requested for your FiHay account. Open this one-time link within 30 minutes:\n\n"
-            + link + "\n\nIf you did not request this, ignore this email. Your password will not change unless the link is used.")
+            "A password reset was requested for your FiHay account. Open the recovery page:\n\n"
+            + link + "\n\nEnter this one-time recovery code (expires in 30 minutes):\n\n"
+            + raw + "\n\nIf you did not request this, ignore this email. Your password will not change unless the code is used.")
     except Exception:
         # Never log a token, email address, password, SMTP exception or message content.
         RECOVERY_LOGGER.warning("Password recovery email could not be sent.")
