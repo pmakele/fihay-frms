@@ -11,12 +11,15 @@ import hashlib
 import hmac
 import secrets
 import json
+import logging
+import re
 import csv
 import io
 from farm_analytics import summary, month_start, csv_safe
+from password_recovery import token_digest, credential_version, session_stamp, mail_configured, recovery_url, send_email
 from contextvars import ContextVar
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -61,6 +64,17 @@ class User(Base):
     active = Column(Integer, default=1)
     is_system_admin = Column(Integer, default=0)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    token_digest = Column(String(64), nullable=False, unique=True, index=True)
+    credential_version = Column(String(64), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
 
 
 class FarmMembership(Base):
@@ -534,13 +548,18 @@ app = FastAPI(title="FiHay Farm Record Management System - Hosted Pilot")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
-PUBLIC_PATHS = {"/login", "/register", "/health", "/manifest.webmanifest", "/sw.js"}
+PUBLIC_PATHS = {"/login", "/register", "/forgot-password", "/reset-password", "/health", "/manifest.webmanifest", "/sw.js"}
 
 @app.middleware("http")
 async def authentication_and_tenant(request: Request, call_next):
     path = request.url.path
     if path in PUBLIC_PATHS or path.startswith("/static/"):
-        return await call_next(request)
+        response = await call_next(request)
+        if path in {"/login", "/register", "/forgot-password", "/reset-password"}:
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return response
 
     user_id = request.session.get("user_id")
     if not user_id:
@@ -548,7 +567,7 @@ async def authentication_and_tenant(request: Request, call_next):
 
     with SessionLocal() as db:
         user = db.query(User).filter(User.id == user_id, User.active == 1).first()
-        if not user:
+        if not user or not hmac.compare_digest(str(request.session.get("auth_stamp", "")), session_stamp(user.password_hash)):
             request.session.clear()
             return RedirectResponse("/login", status_code=303)
 
@@ -839,7 +858,7 @@ def health():
 def login_page(request: Request, next: str = "/"):
     if request.session.get("user_id"):
         return RedirectResponse(_safe_next(next), status_code=303)
-    return templates.TemplateResponse(request, "login.html", {"request": request, "error": "", "next": _safe_next(next)})
+    return templates.TemplateResponse(request, "login.html", {"request": request, "error": "", "next": _safe_next(next), "recovered": request.query_params.get("recovered") == "1"})
 
 
 @app.post("/login", response_class=HTMLResponse)
@@ -856,6 +875,7 @@ def login_submit(request: Request, email: str = Form(...), password: str = Form(
         ).order_by(FarmMembership.id).first()
         request.session.clear()
         request.session["user_id"] = user.id
+        request.session["auth_stamp"] = session_stamp(user.password_hash)
         if membership:
             request.session["farm_id"] = membership.farm_id
         elif user.is_system_admin:
@@ -863,6 +883,115 @@ def login_submit(request: Request, email: str = Form(...), password: str = Form(
             if farm:
                 request.session["farm_id"] = farm.id
     return RedirectResponse(_safe_next(next), status_code=303)
+
+
+# -------------------- Account recovery --------------------
+RESET_MESSAGE = "If this email belongs to an active account, and email recovery is enabled, you will receive a one-time reset link. If you need help, contact FiHay support."
+RESET_ERROR = "This recovery link or code is invalid, expired, or already used. Request a new one."
+RECOVERY_LOGGER = logging.getLogger("fihay.recovery")
+
+
+def request_reset_email(email: str):
+    """Issue a throttled token for an active account; send only to its registered address."""
+    if not mail_configured():
+        return
+    try:
+        now = datetime.utcnow()
+        with SessionLocal() as db:
+            user = db.query(User).filter(User.email == email, User.active == 1).with_for_update().first()
+            if not user:
+                return
+            recent = db.query(PasswordResetToken).filter(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.created_at >= now - timedelta(hours=1)
+            ).order_by(PasswordResetToken.created_at.desc()).all()
+            if len(recent) >= 3 or (recent and recent[0].created_at > now - timedelta(minutes=3)):
+                return
+            raw = secrets.token_urlsafe(32)
+            link = recovery_url(raw)
+            db.add(PasswordResetToken(user_id=user.id, token_digest=token_digest(raw),
+                credential_version=credential_version(user.password_hash), created_at=now,
+                expires_at=now + timedelta(minutes=30)))
+            address = user.email
+            db.commit()
+        send_email(address, "FiHay Farm Manager – password recovery",
+            "A password reset was requested for your FiHay account. Open this one-time link within 30 minutes:\n\n"
+            + link + "\n\nIf you did not request this, ignore this email. Your password will not change unless the link is used.")
+    except Exception:
+        # Never log a token, email address, password, SMTP exception or message content.
+        RECOVERY_LOGGER.warning("Password recovery email could not be sent.")
+
+
+def notify_password_changed(email: str):
+    try:
+        send_email(email, "FiHay Farm Manager – password changed",
+            "Your FiHay password has been changed. If you did not make this change, contact FiHay support immediately.")
+    except Exception:
+        RECOVERY_LOGGER.warning("Password change notification could not be sent.")
+
+
+@app.get("/forgot-password", response_class=HTMLResponse)
+def forgot_password_page(request: Request):
+    return templates.TemplateResponse(request, "forgot_password.html", {
+        "request": request, "email_enabled": mail_configured(), "message": ""})
+
+
+@app.post("/forgot-password", response_class=HTMLResponse)
+def forgot_password_submit(request: Request, background_tasks: BackgroundTasks, email: str = Form("")):
+    normal = _normalise_email(email)
+    if mail_configured() and 0 < len(normal) <= 255:
+        background_tasks.add_task(request_reset_email, normal)
+    return templates.TemplateResponse(request, "forgot_password.html", {
+        "request": request, "email_enabled": mail_configured(), "message": RESET_MESSAGE})
+
+
+@app.get("/reset-password", response_class=HTMLResponse)
+def reset_password_page(request: Request):
+    return templates.TemplateResponse(request, "reset_password.html", {"request": request, "error": ""})
+
+
+@app.post("/reset-password", response_class=HTMLResponse)
+def reset_password_submit(request: Request, background_tasks: BackgroundTasks,
+                          token: str = Form(""), password: str = Form(""), confirm_password: str = Form("")):
+    def invalid(message=RESET_ERROR):
+        return templates.TemplateResponse(request, "reset_password.html", {
+            "request": request, "error": message}, status_code=400)
+    token = token.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        return invalid()
+    if not 8 <= len(password) <= 128:
+        return invalid("Choose a password between 8 and 128 characters.")
+    if password != confirm_password:
+        return invalid("The passwords do not match.")
+    now = datetime.utcnow()
+    with SessionLocal() as db:
+        candidate = db.query(PasswordResetToken).filter_by(token_digest=token_digest(token)).first()
+        if not candidate:
+            return invalid()
+        # Lock the user first, then the token, in the same order as token issuance.
+        user = db.query(User).filter(User.id == candidate.user_id, User.active == 1).with_for_update().first()
+        if not user:
+            return invalid()
+        reset = db.query(PasswordResetToken).filter_by(id=candidate.id).populate_existing().with_for_update().first()
+        if not reset or reset.used_at is not None or reset.expires_at <= now or not hmac.compare_digest(
+                reset.credential_version, credential_version(user.password_hash)):
+            return invalid()
+        # Atomic conditional claim protects against concurrent replay.
+        claimed = db.query(PasswordResetToken).filter(PasswordResetToken.id == reset.id,
+            PasswordResetToken.used_at.is_(None), PasswordResetToken.expires_at > now
+        ).update({PasswordResetToken.used_at: now}, synchronize_session=False)
+        if claimed != 1:
+            db.rollback()
+            return invalid()
+        user.password_hash = hash_password(password)
+        db.query(PasswordResetToken).filter(PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None)).update({PasswordResetToken.used_at: now}, synchronize_session=False)
+        address = user.email
+        db.commit()
+    request.session.clear()
+    if mail_configured():
+        background_tasks.add_task(notify_password_changed, address)
+    return RedirectResponse("/login?recovered=1", status_code=303)
 
 
 @app.get("/register", response_class=HTMLResponse)
@@ -901,7 +1030,7 @@ def register_submit(request: Request, full_name: str = Form(...), email: str = F
         db.add(FarmMembership(user_id=user.id, farm_id=farm.id, role="Owner", active=1))
         seed_master_data(db, farm.id)
         db.commit()
-        request.session.clear(); request.session["user_id"] = user.id; request.session["farm_id"] = farm.id
+        request.session.clear(); request.session["user_id"] = user.id; request.session["farm_id"] = farm.id; request.session["auth_stamp"] = session_stamp(user.password_hash)
     return RedirectResponse("/", status_code=303)
 
 
@@ -980,6 +1109,7 @@ def account_password(request: Request, current_password: str = Form(...), new_pa
         if len(new_password) < 8:
             return templates.TemplateResponse(request, "account.html", ctx(request, message="", error="New password must have at least 8 characters."), status_code=400)
         user.password_hash = hash_password(new_password); db.commit()
+        request.session["auth_stamp"] = session_stamp(user.password_hash)
     return templates.TemplateResponse(request, "account.html", ctx(request, message="Password changed.", error=""))
 
 
