@@ -11,15 +11,18 @@ import hashlib
 import hmac
 import secrets
 import json
+import csv
+import io
+from farm_analytics import summary, month_start, csv_safe
 from contextvars import ContextVar
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, text, event
-from sqlalchemy.orm import declarative_base, relationship, sessionmaker, with_loader_criteria, Session
+from sqlalchemy.orm import declarative_base, relationship, sessionmaker, with_loader_criteria, Session, selectinload
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).resolve()
@@ -442,14 +445,14 @@ class WaterSource(Base):
 
 
 DEFAULT_MASTER_DATA = {
-    "Crop": ["Watermelon", "Maize", "Chillies", "Mushrooms", "Rape", "Lettuce", "Cabbage", "Broccoli", "Cauliflower"],
+    "Crop": ["Watermelon", "Maize", "Chillies", "Mushrooms", "Moringa", "Dragon fruit", "Cactus", "Rape", "Lettuce", "Cabbage", "Broccoli", "Cauliflower"],
     "Crop Variety": ["Crimson Sweet"],
     "Unit": ["kg", "tonne", "head", "bundle", "bag", "unit", "litre", "ml", "g", "tray", "crate", "hour", "day"],
     "Expense Category": ["Seed/Spawn", "Fertiliser/Manure", "Crop Protection", "Animal Feed", "Animal Health", "Labour", "Water/Irrigation", "Fuel/Transport", "Packaging", "Repairs", "Other"],
     "Payment Method": ["Business Account", "Cash", "Mobile Money", "Owner Contribution"],
     "Irrigation Method": ["Drip", "Sprinkler", "Hand watering", "Other"],
     "Water Source Type": ["Borehole", "Tank", "Reservoir", "Municipal", "Other"],
-    "Livestock Species": ["Goat", "Chicken", "Guinea Fowl", "Cattle", "Sheep", "Pig", "Rabbit", "Other"],
+    "Livestock Species": ["Goat", "Chicken", "Guinea Fowl", "Cattle", "Sheep", "Pig", "Rabbit", "Turkey", "Dog", "Other"],
     "Livestock Breed": ["Boer", "Indigenous", "Other"],
     "Vaccine/Medicine": ["Other"],
     "Labour Task": ["Land Preparation", "Planting", "Weeding", "Irrigation", "Spraying", "Harvesting", "Packing", "General Farm Work"],
@@ -569,7 +572,7 @@ async def authentication_and_tenant(request: Request, call_next):
 
         active_membership = next((m for m in memberships if m.farm_id == active_farm_id), None)
         role = "Platform Admin" if user.is_system_admin else (active_membership.role if active_membership else "")
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and role == "Viewer" and not path.startswith("/switch-farm/"):
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and role == "Viewer" and path != "/switch-farm" and not path.startswith("/switch-farm/"):
             return JSONResponse({"detail": "This account has view-only access."}, status_code=403)
         if path.startswith("/admin/") and not user.is_system_admin and role not in {"Owner", "Manager"}:
             return RedirectResponse("/", status_code=303)
@@ -581,7 +584,9 @@ async def authentication_and_tenant(request: Request, call_next):
 
     token = CURRENT_FARM_ID.set(request.state.farm_id)
     try:
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     finally:
         CURRENT_FARM_ID.reset(token)
 
@@ -1007,36 +1012,101 @@ def ensure_system_admin():
 
 ensure_system_admin()
 
-# -------------------- Dashboard --------------------
+# -------------------- Dashboard and management reports --------------------
+def finance_data(db, farm_id, months):
+    today = date.today()
+    months = months if months in (3, 6, 12) else 6
+    first = month_start(today, 1 - months)
+    sales = db.query(Sale).filter(Sale.farm_id == farm_id, Sale.sale_date >= first,
+                                  Sale.sale_date <= today).order_by(Sale.sale_date.desc(), Sale.id.desc()).all()
+    expenses = db.query(Expense).filter(Expense.farm_id == farm_id, Expense.expense_date >= first,
+                                         Expense.expense_date <= today).order_by(Expense.expense_date.desc(), Expense.id.desc()).all()
+    return summary(sales, expenses, today, months)
+
+
 @app.get("/", response_class=HTMLResponse)
-def dashboard(request: Request):
+def dashboard(request: Request, months: int = 6):
     with SessionLocal() as db:
         farm = current_farm(db)
-        total_expenses = db.query(func.coalesce(func.sum(Expense.amount), 0)).scalar() or 0
-        sales = db.query(Sale).order_by(Sale.sale_date.desc()).all()
-        total_sales = sum(s.total for s in sales)
-        total_paid = sum(s.amount_paid or 0 for s in sales)
-        outstanding = sum(s.balance for s in sales)
-        active_crops = db.query(CropCycle).filter(CropCycle.status.in_(["Planned", "Nursery", "Growing", "Harvesting"])).count()
-        groups = db.query(Livestock).all()
-        livestock_qty = sum(g.current_total() for g in groups)
-        plot_count = db.query(Plot).count()
-        water_count = db.query(WaterSource).count()
-        inventory_items = db.query(InventoryItem).all()
-        low_stock_count = sum(1 for x in inventory_items if x.min_stock_level is not None and x.current_qty() <= x.min_stock_level)
-        open_incidents = db.query(Incident).filter(Incident.status.in_(["Open", "Monitoring"])).count()
-        recent_incidents = db.query(Incident).order_by(Incident.incident_date.desc(), Incident.id.desc()).limit(5).all()
-        recent_expenses = db.query(Expense).order_by(Expense.expense_date.desc(), Expense.id.desc()).limit(5).all()
-        recent_sales = sales[:5]
-        upcoming_health = db.query(LivestockEvent).filter(
-            LivestockEvent.next_due_date.is_not(None), LivestockEvent.next_due_date >= date.today()
-        ).order_by(LivestockEvent.next_due_date.asc()).limit(5).all()
-        return templates.TemplateResponse(request, "dashboard.html", ctx(request,
-            farm=farm, total_expenses=total_expenses, total_sales=total_sales, total_paid=total_paid,
-            outstanding=outstanding, net_cash=total_paid-total_expenses, active_crops=active_crops,
-            livestock_qty=livestock_qty, plot_count=plot_count, water_count=water_count,
-            inventory_count=len(inventory_items), low_stock_count=low_stock_count, open_incidents=open_incidents,
-            recent_expenses=recent_expenses, recent_sales=recent_sales, upcoming_health=upcoming_health, recent_incidents=recent_incidents))
+        if not farm:
+            return RedirectResponse("/onboarding", status_code=303)
+        fin = finance_data(db, farm.id, months)
+        today = date.today()
+        crop_cycles = db.query(CropCycle).filter(CropCycle.farm_id == farm.id,
+            CropCycle.status.in_(["Planned", "Nursery", "Growing", "Harvesting"])
+        ).order_by(CropCycle.expected_harvest_date.asc().nullslast(), CropCycle.id).all()
+        groups = db.query(Livestock).filter(Livestock.farm_id == farm.id).options(selectinload(Livestock.events)).all()
+        livestock_qty = sum(g.current_total() for g in groups if g.status == "Active")
+        species = {}
+        for group in groups:
+            if group.status == "Active":
+                species[group.species] = species.get(group.species, 0) + group.current_total()
+        inventory_items = db.query(InventoryItem).filter(InventoryItem.farm_id == farm.id).options(selectinload(InventoryItem.transactions)).all()
+        low_stock = [item for item in inventory_items if item.min_stock_level is not None and item.available_qty() <= item.min_stock_level]
+        incidents = db.query(Incident).filter(Incident.farm_id == farm.id, Incident.status.in_(["Open", "Monitoring"])).order_by(Incident.incident_date.desc()).all()
+        health_events = db.query(LivestockEvent).filter(LivestockEvent.farm_id == farm.id,
+            LivestockEvent.next_due_date.is_not(None), LivestockEvent.next_due_date <= today + timedelta(days=30)
+        ).options(selectinload(LivestockEvent.group)).order_by(LivestockEvent.next_due_date.asc()).all()
+        alerts = []
+        for e in health_events:
+            if e.group and e.group.status == "Active":
+                alerts.append(dict(title=e.event_type + " follow-up", detail=e.group.batch_name, due=e.next_due_date, href="/livestock/" + str(e.group_id)))
+        for c in crop_cycles:
+            if c.expected_harvest_date and c.expected_harvest_date <= today + timedelta(days=30):
+                alerts.append(dict(title=c.crop + " expected harvest", detail="Crop cycle", due=c.expected_harvest_date, href="/crops/" + str(c.id)))
+        for item in inventory_items:
+            if item.next_service_date and item.next_service_date <= today + timedelta(days=30):
+                alerts.append(dict(title=item.item_name + " service", detail="Equipment maintenance", due=item.next_service_date, href="/inventory/" + str(item.id)))
+        alerts.sort(key=lambda a: a["due"])
+        crop_progress = []
+        for c in crop_cycles[:6]:
+            percent = None
+            if c.planting_date and c.expected_harvest_date and c.expected_harvest_date > c.planting_date:
+                percent = min(100, max(0, round(100 * (today - c.planting_date).days / (c.expected_harvest_date - c.planting_date).days)))
+            crop_progress.append(dict(cycle=c, percent=percent))
+        return templates.TemplateResponse(request, "dashboard.html", ctx(request, farm=farm,
+            fin=fin, today=today, active_crops=len(crop_cycles), crop_progress=crop_progress,
+            livestock_qty=livestock_qty, species=sorted(species.items(), key=lambda x: x[1], reverse=True)[:6],
+            inventory_count=len(inventory_items), low_stock=low_stock[:5], low_stock_count=len(low_stock),
+            open_incidents=len(incidents), recent_incidents=incidents[:4], alerts=alerts[:6], alert_count=len(alerts),
+            recent_expenses=fin["expenses"][:5], recent_sales=fin["sales"][:5]))
+
+
+@app.get("/reports", response_class=HTMLResponse)
+def reports(request: Request, months: int = 6):
+    with SessionLocal() as db:
+        farm = current_farm(db)
+        if not farm:
+            return RedirectResponse("/onboarding", status_code=303)
+        fin = finance_data(db, farm.id, months)
+        evidence = [
+            ("Sales register", bool(fin["sales"]), len(fin["sales"])),
+            ("Expense register", bool(fin["expenses"]), len(fin["expenses"])),
+            ("Expenses with receipt details", any(e.receipt_filename or e.reference for e in fin["expenses"]), sum(bool(e.receipt_filename or e.reference) for e in fin["expenses"])),
+            ("Crop cycles", (crop_count := db.query(CropCycle).filter(CropCycle.farm_id == farm.id).count()) > 0, crop_count),
+            ("Livestock groups", (group_count := db.query(Livestock).filter(Livestock.farm_id == farm.id).count()) > 0, group_count),
+            ("Inventory register", (item_count := db.query(InventoryItem).filter(InventoryItem.farm_id == farm.id).count()) > 0, item_count),
+        ]
+        return templates.TemplateResponse(request, "reports.html", ctx(request, farm=farm, fin=fin, evidence=evidence),
+                                          headers={"Cache-Control": "no-store"})
+
+
+@app.get("/reports/transactions.csv")
+def report_csv(months: int = 6):
+    with SessionLocal() as db:
+        farm = current_farm(db)
+        if not farm:
+            return RedirectResponse("/onboarding", status_code=303)
+        fin = finance_data(db, farm.id, months)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["Record date", "Type", "Description", "Category", "Recorded sales BWP", "Paid against sales BWP", "Recorded expense BWP", "Outstanding BWP"])
+        rows = [(s.sale_date, "Sale", s.product, s.sale_type, s.total, s.amount_paid or 0, 0, s.balance) for s in fin["sales"]]
+        rows += [(e.expense_date, "Expense", e.description, e.category, 0, 0, e.amount, 0) for e in fin["expenses"]]
+        for row in sorted(rows, key=lambda r: r[0], reverse=True):
+            writer.writerow([csv_safe(v) for v in row])
+        return Response(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="fihay-farm-records.csv"', "Cache-Control": "no-store"})
 
 
 # -------------------- Plots --------------------
@@ -1767,7 +1837,7 @@ def add_produce_adjustment(crop_cycle_id: int = Form(...), movement_date: str = 
 def inventory(request: Request):
     with SessionLocal() as db:
         rows = db.query(InventoryItem).order_by(InventoryItem.category, InventoryItem.item_name).all()
-        low_stock = [x for x in rows if x.min_stock_level is not None and x.current_qty() <= x.min_stock_level]
+        low_stock = [x for x in rows if x.min_stock_level is not None and x.available_qty() <= x.min_stock_level]
         return templates.TemplateResponse(request, "inventory.html", ctx(request, rows=rows, low_stock=low_stock, edit_item=None))
 
 

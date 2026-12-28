@@ -1,0 +1,4 @@
+<div class="chart-head"><div><h2>Financial activity</h2><p class="muted">Payments attributed to sale dates, compared with expense dates.</p></div><div class="chart-legend"><span><i></i> Payments</span><span><i class="cost"></i> Expenses</span></div></div>
+<div class="activity-chart" role="group" aria-label="Monthly payments and expenses">
+{% for b in fin.chart %}<div class="activity-month"><strong>{{ b.label }}</strong><div class="chart-pair"><div class="chart-line"><div class="track"><i style="width:{{ b.paid_width }}%"></i></div><span>P{{ "{:,.2f}".format(b.paid) }}</span></div><div class="chart-line"><div class="track"><i class="cost" style="width:{{ b.expense_width }}%"></i></div><span>P{{ "{:,.2f}".format(b.expenses) }}</span></div></div></div>{% endfor %}
+</div>
