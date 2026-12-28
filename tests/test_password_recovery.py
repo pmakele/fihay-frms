@@ -1,5 +1,6 @@
 """Recovery integration tests on a disposable database; never a production database."""
 import os
+import json
 import secrets
 import tempfile
 import unittest
@@ -13,15 +14,44 @@ os.environ["DATABASE_URL"] = "sqlite:///" + str(Path(temp.name) / "recovery.db")
 os.environ["SECRET_KEY"] = "test-only-recovery-secret"
 os.environ["COOKIE_SECURE"] = "0"
 os.environ["ALLOW_REGISTRATION"] = "1"
-for k in ("ADMIN_EMAIL", "ADMIN_PASSWORD", "SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM"):
+for k in ("ADMIN_EMAIL", "ADMIN_PASSWORD", "SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "MAIL_PROVIDER", "BREVO_API_KEY", "BREVO_FROM_EMAIL"):
     os.environ.pop(k, None)
 
 from fastapi.testclient import TestClient
 from app import app, SessionLocal, PasswordResetToken, User, Farm, FarmMembership
-from password_recovery import token_digest, credential_version, recovery_url
+from password_recovery import token_digest, credential_version, recovery_url, mail_configured, send_email
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_brevo_transport(self):
+        with patch.dict(os.environ, {"MAIL_PROVIDER": "brevo"}):
+            self.assertFalse(mail_configured())
+            with patch.dict(os.environ, {
+                "BREVO_API_KEY": "test-not-a-real-key",
+                "BREVO_FROM_EMAIL": "sender@example.invalid",
+                "BREVO_FROM_NAME": "FiHay Test",
+            }), patch("password_recovery.urlopen") as send:
+                self.assertTrue(mail_configured())
+                response = send.return_value.__enter__.return_value
+                response.status = 201
+                response.read.side_effect = lambda: b'{"messageId":"test-id"}'
+                send_email("recipient@example.invalid", "Test subject", "Test message")
+                request = send.call_args.args[0]
+                self.assertEqual(request.full_url, "https://api.brevo.com/v3/smtp/email")
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(request.get_header("Api-key"), "test-not-a-real-key")
+                self.assertEqual(send.call_args.kwargs["timeout"], 12)
+                payload = json.loads(request.data)
+                self.assertEqual(payload["sender"], {"email": "sender@example.invalid", "name": "FiHay Test"})
+                self.assertEqual(payload["to"], [{"email": "recipient@example.invalid"}])
+                self.assertEqual(payload["subject"], "Test subject")
+                self.assertEqual(payload["textContent"], "Test message")
+                response.status = 400
+                with self.assertRaises(RuntimeError):
+                    send_email("recipient@example.invalid", "Test subject", "Test message")
+            self.assertFalse(mail_configured())
+        print("PASS: Brevo HTTPS API configuration, authenticated POST payload, success and failure handling (mocked).")
+
     def test_recovery(self):
         owner, other, anonymous = TestClient(app), TestClient(app), TestClient(app)
         old_password = "old-local-password"
@@ -90,7 +120,14 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(response.status_code,200)
             self.assertEqual(send.call_count,1)
             self.assertEqual(send.call_args.args[0],new_email)
-            self.assertIn("/reset-password#",send.call_args.args[2])
+            body = send.call_args.args[2]
+            self.assertIn("/reset-password", body)
+            self.assertNotIn("/reset-password#", body)
+            code = body.split("expires in 30 minutes):\n\n", 1)[1].split("\n", 1)[0]
+            self.assertEqual(len(code), 43)
+            with SessionLocal() as db:
+                self.assertIsNotNone(db.query(PasswordResetToken).filter_by(token_digest=token_digest(code)).first())
+            self.assertEqual(recover(code).status_code,303)
         print("PASS: safe reset links, consistent recovery response, expiry, one-time use, confirmation, old session invalidation, password replacement, preserved memberships and mail throttling.")
 
 

@@ -99,7 +99,16 @@ PYTHONPATH=. python tests/test_premium.py
 ## Password recovery
 The login page links to `/forgot-password`. Recovery tokens are random, stored by digest, bound to the existing credential version, expire after 30 minutes and can be used once. Password changes invalidate earlier authenticated sessions and outstanding recovery links. A new `password_reset_tokens` table is created by the app on startup; existing user and farm data are retained.
 
-To enable automatic recovery emails, configure these Render environment variables securely:
+To enable automatic recovery emails on Render's free tier, use the Brevo HTTPS transactional email API (outbound SMTP ports are blocked). Verify the sender in Brevo and set these variables in Render's Environment settings, not GitHub:
+- `MAIL_PROVIDER=brevo`
+- `BREVO_API_KEY` (secret generated in Brevo)
+- `BREVO_FROM_EMAIL` (verified sender)
+- `BREVO_FROM_NAME` (optional, defaults to FiHay Farm Manager)
+- `PUBLIC_BASE_URL=https://fihay-frms.onrender.com`
+
+Recovery email contains a reset-page address and a separate single-use code so email click-tracking cannot put the code in a tracked URL. Test by requesting recovery for an account you control, then check delivery and complete the reset.
+
+On hosting that allows outbound SMTP, set `MAIL_PROVIDER=smtp` (the default) and configure:
 - `SMTP_HOST`, `SMTP_FROM`, `SMTP_PORT` (default 587), `SMTP_SECURITY` (`starttls` or `ssl`)
 - `SMTP_USER` and `SMTP_PASSWORD` if the provider requires authentication
 - `PUBLIC_BASE_URL` (HTTPS origin, defaults to the deployed FiHay URL)
