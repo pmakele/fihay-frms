@@ -1,0 +1,6 @@
+<div class="cards financial-cards">
+  <div class="card kpi"><span>Recorded sales</span><strong>P{{ "{:,.2f}".format(fin.invoiced) }}</strong><small>Value of sales in this period</small></div>
+  <div class="card kpi"><span>Payments recorded</span><strong>P{{ "{:,.2f}".format(fin.paid) }}</strong><small>Paid against those sales</small></div>
+  <div class="card kpi"><span>Recorded expenses</span><strong>P{{ "{:,.2f}".format(fin.costs) }}</strong><small>Costs recorded in this period</small></div>
+  <div class="card kpi emphasis"><span>Payments less expenses</span><strong>P{{ "{:,.2f}".format(fin.net) }}</strong><small>Not an audited cash-flow balance</small></div>
+</div>

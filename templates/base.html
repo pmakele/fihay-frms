@@ -3,24 +3,54 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#315b38">
-  <title>{% block title %}FiHay FRMS{% endblock %}</title>
+  <meta name="theme-color" content="#153e31">
+  <title>{% block title %}FiHay Farm Manager{% endblock %}</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/premium.css?v=3">
 </head>
 <body>
 <div id="offlineBanner" class="offline-banner" hidden>Offline mode: records without file attachments will be queued and sent when the farm server is reachable again.</div>
-<header class="topbar">
-  <div class="brand">FiHay <span>Farm Records</span>{% if current_farm %}<small class="brand-farm">{{ current_farm.name }}</small>{% endif %}</div>{% if farm_choices|length > 1 %}<form class="farm-switch" method="post" action="/switch-farm" data-no-offline-queue="true"><select name="farm_id" onchange="this.form.submit()">{% for fid,fname,frole in farm_choices %}<option value="{{ fid }}" {% if current_farm and fid==current_farm.id %}selected{% endif %}>{{ fname }}</option>{% endfor %}</select></form>{% endif %}
-  <button class="navtoggle" aria-label="Menu" onclick="document.querySelector('.nav').classList.toggle('open')">☰</button>
-  <nav class="nav">
-    <a href="/">Dashboard</a><a href="/plots">Plots</a><a href="/crops">Crops</a><a href="/harvests">Harvest</a>
-    <a href="/sales">Sales</a><a href="/expenses">Expenses</a><a href="/livestock">Livestock</a><a href="/inventory">Inventory</a>
-    <a href="/water">Water</a><a href="/incidents">Incidents</a><a href="/help">AI Help</a>{% if current_role in ["Owner","Manager","Platform Admin"] %}<a href="/admin/master-data">Admin</a><a href="/admin/users">Users</a>{% endif %}{% if current_user and current_user.is_system_admin %}<a href="/platform/farms">Farms</a>{% endif %}<a href="/account">Account</a><a href="/logout">Sign out</a>
-  </nav>
-</header>
-<main class="container">{% block content %}{% endblock %}</main>
-<footer>FiHay Farm Records • hosted multi-farm pilot • {{ current_farm.name if current_farm else "no farm selected" }}</footer>
+{% set path = request.url.path %}
+{% macro navlink(url, label, glyph) %}<a href="{{ url }}"{% if (url == "/" and path == "/") or (url != "/" and (path == url or path.startswith(url + "/"))) %} class="nav-active" aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">{{ glyph }}</span>{{ label }}</a>{% endmacro %}
+<div class="workspace">
+  <aside class="sidebar" id="workspaceNav">
+    <a class="product-brand" href="/"><img src="/static/icon/fihay-icon.svg" width="42" height="42" alt=""><div><strong>FiHay</strong><span>Farm Manager</span></div></a>
+    <div class="farm-profile"><span class="farm-avatar">{{ (current_farm.name[:2] if current_farm else "FH")|upper }}</span><div><strong>{{ current_farm.name if current_farm else "Select a farm" }}</strong><small>{{ current_role or "Farm workspace" }}</small></div></div>
+    {% if farm_choices|length > 1 %}<form class="farm-switch" method="post" action="/switch-farm" data-no-offline-queue="true"><label for="farmSelect">Switch farm</label><select id="farmSelect" name="farm_id" onchange="this.form.submit()">{% for fid,fname,frole in farm_choices %}<option value="{{ fid }}" {% if current_farm and fid == current_farm.id %}selected{% endif %}>{{ fname }}</option>{% endfor %}</select></form>{% endif %}
+    <nav aria-label="Farm management" class="workspace-nav">
+      <div class="nav-caption">Workspace</div>
+      {{ navlink("/", "Overview", "▦") }}
+      {{ navlink("/plots", "Plots", "▧") }}
+      {{ navlink("/crops", "Crop management", "⌘") }}
+      {{ navlink("/harvests", "Harvests", "◫") }}
+      {{ navlink("/livestock", "Animal management", "◇") }}
+      <div class="nav-caption">Business</div>
+      {{ navlink("/sales", "Sales", "↗") }}
+      {{ navlink("/expenses", "Expenses", "↘") }}
+      {{ navlink("/reports", "Finance readiness", "▤") }}
+      {{ navlink("/inventory", "Inventory", "▣") }}
+      {{ navlink("/water", "Water resources", "≈") }}
+      {{ navlink("/incidents", "Incidents", "!") }}
+      <div class="nav-caption">Support & settings</div>
+      {{ navlink("/help", "Farm help", "?") }}
+      {% if current_role in ["Owner","Manager","Platform Admin"] %}{{ navlink("/admin/master-data", "Master data", "⚙") }}{{ navlink("/admin/users", "Users", "♙") }}{{ navlink("/admin/farm", "Farm settings", "⌂") }}{% endif %}
+      {% if current_user and current_user.is_system_admin %}{{ navlink("/platform/farms", "All farms", "▦") }}{% endif %}
+      {{ navlink("/account", "My account", "●") }}
+      {{ navlink("/logout", "Sign out", "↪") }}
+    </nav>
+    <div class="sidebar-foot">FiHay Plains <small>Agri-Tech Division</small></div>
+  </aside>
+  <div class="workspace-main">
+    <header class="workspace-top"><button type="button" class="workspace-menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="workspaceNav">☰</button><div class="workspace-context"><strong>{{ current_farm.name if current_farm else "FiHay Farm Manager" }}</strong><span>{{ current_farm.location if current_farm and current_farm.location else "Farm workspace" }}</span></div><a class="user-link" href="/account"><span class="user-avatar">{{ (current_user.full_name or current_user.email or "U")[0]|upper if current_user else "F" }}</span><span>{{ current_user.full_name or current_user.email if current_user else "Account" }}</span></a></header>
+    <main class="container" id="main-content">{% block content %}{% endblock %}</main>
+    <footer>FiHay Farm Manager · FiHay Plains Agri-Tech Division</footer>
+  </div>
+</div>
+<script>
+const menu=document.querySelector('.workspace-menu'); const side=document.getElementById('workspaceNav');
+if(menu&&side){menu.addEventListener('click',()=>{const open=side.classList.toggle('is-open');menu.setAttribute('aria-expanded',String(open));}); document.addEventListener('keydown',e=>{if(e.key==='Escape'){side.classList.remove('is-open');menu.setAttribute('aria-expanded','false');}});}
+</script>
 <script>window.FIHAY_USER_ID={{ current_user.id if current_user else 'null' }};window.FIHAY_FARM_ID={{ current_farm.id if current_farm else 'null' }};window.FIHAY_FARM_NAME={{ (current_farm.name if current_farm else '')|tojson }};</script>
 <script src="/static/offline.js" defer></script>
 <script>
@@ -33,7 +63,7 @@ function bindHarvestCalc(formId){
   plant?.addEventListener('change',calc);dur?.addEventListener('input',calc);calc();
 }
 function bindLivestockEventForm(formId){const f=document.getElementById(formId);if(!f)return;const type=f.querySelector('[name="event_type"]');const sections=f.querySelectorAll('[data-event-section]');function refresh(){const v=type.value;sections.forEach(s=>{const allowed=(s.dataset.eventSection||'').split('|');s.style.display=allowed.includes(v)?'block':'none';});}type?.addEventListener('change',refresh);refresh();}
-function bindSaleType(formId){const f=document.getElementById(formId);if(!f)return;const t=f.querySelector('[name="sale_type"]');const crop=f.querySelector('[data-sale-crop]');const live=f.querySelector('[data-sale-livestock]');function r(){if(crop)crop.style.display=t.value==='Crop'?'block':'none';if(live)live.style.display=t.value==='Livestock'?'block':'none';}t?.addEventListener('change',r);r();}
+function bindSaleType(formId){const f=document.getElementById(formId);if(!f)return;const t=f.querySelector('[name="sale_type"]');const crop=f.querySelector('[data-sale-crop]');const live=f.querySelectorAll('[data-sale-livestock]');function r(){if(crop)crop.style.display=t.value==='Crop'?'block':'none';live.forEach(el=>el.style.display=t.value==='Livestock'?'block':'none');}t?.addEventListener('change',r);r();}
 </script>
 {% block scripts %}{% endblock %}
 </body></html>

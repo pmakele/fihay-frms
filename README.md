@@ -80,3 +80,18 @@ See `DEPLOY_RENDER.md` for the included Render deployment path. The app also inc
 ## Pilot limitation
 
 This is suitable for a small, controlled farmer pilot. Before a large BAM-wide rollout, add production-grade migration tooling, email verification/password reset, formal audit logging, automated restore testing, privacy/consent policy, and a clear policy on which aggregated farm data BAM can see.
+
+## Premium management dashboard (December 2026)
+
+The hosted app now includes a responsive management workspace, a 3/6/12-month financial overview, crop schedule and livestock/inventory reminders, and a finance-readiness report at `/reports`. CSV export and browser print/PDF use the selected farm and reporting period. The report is a management record summary rather than an audited statement: recorded payments are attributed to their original sale dates because there is no separate payment-date ledger.
+
+No database migration is needed. Keep the existing Render `DATABASE_URL` pointing to the configured Neon database. No Render environment variables are changed by this release.
+
+For shared-device privacy, the service worker caches only static assets, not authenticated farm records. Text-only record entry still queues from forms already opened online; navigation to another private page requires connectivity.
+
+Run the integration smoke test against a temporary local database:
+
+```sh
+pip install -r requirements.txt httpx
+PYTHONPATH=. python tests/test_premium.py
+```
