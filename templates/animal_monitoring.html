@@ -1,0 +1,32 @@
+{% extends "base.html" %}{% block title %}Animal production · FiHay Farm Manager{% endblock %}{% block content %}
+<section class="overview-head">
+  <div><p class="eyebrow">Animal production intelligence</p><h1>Livestock performance</h1><p class="muted">Monitor population, breeding, health and production movements.</p></div>
+  <div class="head-actions"><a href="/livestock" class="btn-secondary">Livestock register</a>{% if current_role != "Viewer" %}<a href="/livestock" class="btn-primary">+ Record activity</a>{% endif %}</div>
+</section>
+<div class="period-row"><div><h2>Production performance</h2><span class="muted">{{ m.first.strftime('%d %b %Y') }} – {{ m.today.strftime('%d %b %Y') }}</span></div><form method="get" action="/livestock/monitoring" class="period-form"><label for="months">Period</label><select id="months" name="months" onchange="this.form.submit()">{% for n in [3,6,12] %}<option value="{{ n }}" {% if n==m.months %}selected{% endif %}>Last {{ n }} months</option>{% endfor %}</select><noscript><button type="submit">Apply</button></noscript></form></div>
+<div class="cards financial-cards">
+  <div class="card kpi"><span>Current population</span><strong>{{ m.count }}</strong><small>{{ m.group_count }} active groups</small></div>
+  <div class="card kpi"><span>Born / hatched (recorded births)</span><strong>{{ m.totals.Birth }}</strong><small>During selected period</small></div>
+  <div class="card kpi"><span>Recorded deaths</span><strong>{{ m.totals.Death }}</strong><small>During selected period</small></div>
+  <div class="card kpi"><span>Animals sold</span><strong>{{ m.totals.Sale }}</strong><small>During selected period</small></div>
+</div>
+<div class="dashboard-grid">
+  <section class="card chart-card"><div class="section-title"><h2>Production trends</h2></div>
+  <div class="chart-legend"><span><i></i>Births</span><span><i style="background:#b86452"></i>Deaths</span><span><i style="background:#c7a04c"></i>Sales</span></div>
+  <div class="activity-chart">{% for t in m.trend %}<div class="activity-month"><strong>{{ t.label }}</strong><div class="chart-pair">
+  {% for key, color in [('births','#458360'),('deaths','#b86452'),('sales','#c7a04c')] %}<div class="chart-line"><div class="track"><i style="width:{{ t[key ~ '_width'] }}%;background:{{ color }}"></i></div><span>{{ t[key] }}</span></div>{% endfor %}
+  </div></div>{% endfor %}</div><p class="muted">Headcount by recorded events. Missing records are not estimated.</p></section>
+  <section class="card priority-card"><div class="section-title"><h2>Breeding watch</h2><span class="tag">{{ m.tracked }} individually tracked</span></div>
+    <div class="cards mini"><div><span>Pregnant</span><strong>{{ m.pregnant }}</strong></div><div><span>Mated</span><strong>{{ m.mated }}</strong></div><div><span>Expected within 30 days or past date</span><strong>{{ m.upcoming_births }}</strong></div></div>
+    <p class="muted">Based on recorded individual breeding status, not all animals in the herd.</p>
+    {% for b in m.expected[:8] %}<a class="alert-row" href="/livestock/{{ b.group_id }}"><span class="alert-dot {{ 'overdue' if b.due < m.today else '' }}"></span><div><strong>{{ b.animal }} · {{ b.group }}</strong><small>{{ b.status }} · expected {{ b.due.strftime('%d %b %Y') }}{% if b.due < m.today %} · date passed{% endif %}</small></div><span>›</span></a>{% else %}<p class="empty">No expected birth dates recorded for active breeding animals.</p>{% endfor %}
+  </section>
+</div>
+<div class="grid2">
+<section class="card"><div class="section-title"><h2>Health and care follow-ups</h2><span class="tag">{{ m.overdue_care }} past due date</span></div><p class="muted">Recorded follow-up dates within 30 days, including past dates. Check completion in the event history.</p>
+{% for b in m.care[:12] %}<a class="alert-row" href="/livestock/{{ b.group_id }}"><span class="alert-dot {{ 'overdue' if b.due < m.today else '' }}"></span><div><strong>{{ b.type }} · {{ b.group }}</strong><small>{{ b.animal }}{% if b.product %} · {{ b.product }}{% endif %} · {{ b.due.strftime('%d %b %Y') }}{% if b.due < m.today %} · date passed{% endif %}</small></div><span>›</span></a>{% else %}<p class="empty">No recorded health follow-up dates in this window.</p>{% endfor %}{% if m.care|length > 12 %}<p class="muted">Showing first 12 of {{ m.care|length }} recorded dates.</p>{% endif %}</section>
+<section class="card"><div class="section-title"><h2>Population by species</h2><span class="tag">{{ m.count }} animals</span></div>{% for name,count in m.species %}<div class="animal-row"><div><strong>{{ name }}</strong><small>Active groups</small></div><strong>{{ count }}</strong></div>{% else %}<p class="empty">No active groups yet.</p>{% endfor %}<div class="chart-footer"><span>Purchases</span><strong>{{ m.totals.Purchase }}</strong><span>Transfers in / out</span><strong>{{ m.totals['Transfer In'] }} / {{ m.totals['Transfer Out'] }}</strong></div></section>
+</div>
+<section class="card" style="margin-top:16px"><div class="section-title"><h2>Group production scorecard</h2><a href="/livestock">Manage groups →</a></div><p class="muted">Current population and period movement for each group. Includes closed groups to preserve historical records.</p>
+{% if m.group_rows %}<div class="tablewrap"><table><thead><tr><th>Group</th><th>Status</th><th>Current</th><th>Born</th><th>Deaths</th><th>Sold</th><th>Purchased</th><th>Transfers in/out</th><th>Pregnant / mated</th></tr></thead><tbody>{% for g in m.group_rows %}<tr><td><a href="/livestock/{{ g.id }}"><strong>{{ g.name }}</strong></a><small>{{ g.species }}</small></td><td>{{ g.status }}</td><td>{{ g.count }}</td><td>{{ g.births }}</td><td>{{ g.deaths }}</td><td>{{ g.sales }}</td><td>{{ g.purchases }}</td><td>{{ g.transfers_in }} / {{ g.transfers_out }}</td><td>{{ g.pregnant }} / {{ g.mated }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="empty">Create a livestock group to start monitoring.</p>{% endif %}</section>
+{% endblock %}

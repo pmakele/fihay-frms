@@ -16,6 +16,7 @@ import re
 import csv
 import io
 from farm_analytics import summary, month_start, csv_safe
+from animal_monitoring import monitoring
 from password_recovery import token_digest, credential_version, session_stamp, mail_configured, recovery_url, send_email
 from contextvars import ContextVar
 
@@ -1650,6 +1651,19 @@ def livestock(request: Request):
     with SessionLocal() as db:
         rows = db.query(Livestock).order_by(Livestock.batch_name).all()
         return templates.TemplateResponse(request, "livestock.html", ctx(request, rows=rows, edit_group=None))
+
+
+@app.get("/livestock/monitoring", response_class=HTMLResponse)
+def livestock_monitoring(request: Request, months: int = 6):
+    with SessionLocal() as db:
+        farm = current_farm(db)
+        if not farm:
+            return RedirectResponse("/onboarding", status_code=303)
+        groups = db.query(Livestock).filter(Livestock.farm_id == farm.id).options(
+            selectinload(Livestock.animals), selectinload(Livestock.events)
+        ).order_by(Livestock.species, Livestock.batch_name).all()
+        data = monitoring(groups, date.today(), months)
+        return templates.TemplateResponse(request, "animal_monitoring.html", ctx(request, m=data))
 
 
 @app.post("/livestock")
