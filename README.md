@@ -129,3 +129,11 @@ On hosting that allows outbound SMTP, set `MAIL_PROVIDER=smtp` (the default) and
 - `PUBLIC_BASE_URL` (HTTPS origin, defaults to the deployed FiHay URL)
 
 Without mail configuration, recovery requests display contact details for verified manual support, not a false delivery confirmation. Never share recovery codes or passwords in repository files, email logs, or publicly. Run local tests using `PYTHONPATH=. python tests/test_password_recovery.py`.
+
+## Animal production and reporting release candidate
+
+- Animal management opens on a production dashboard. Group workspaces separate animal identification, breeding, care, daily measurements and stock movements. Individually tracked animals remain part of their opening group headcount, not additional stock.
+- Births and losses change recorded headcount. The livestock sale action opens the financial sales module to create one linked sale and stock event. Legacy manual sale events are retained.
+- The additive `livestock_production_records` table records dated group feed/water, applicable species output, and individual/group weight observations. No feed inventory deduction or expense posting is automatic. Measurement creation and correction require a connection. Snapshot and period summaries use recorded values; weight observations are not summed.
+- Reports centre contains 30 detailed report types plus existing financial summary and transaction export. Dated reports support start/end filters; livestock reports support group filters. Current registers and due calendars are labelled snapshots. CSV exports protect spreadsheet formulas. Print uses browser PDF. Report catalogue and direct URLs enforce existing package, role and selected-farm restrictions.
+- This is a release candidate: browser layout and PostgreSQL upgrade testing remain required prior to production deployment. Further work includes species workflows (incubation batches, lactation and weaning, paired internal transfers, dog breeding/boarding contracts), group-level costing and profitability, and auditable corrections.

@@ -17,8 +17,10 @@ import tempfile
 import re
 import csv
 import io
+import math
 from farm_analytics import summary, month_start, csv_safe
 from animal_monitoring import monitoring
+from production_reporting import REPORTS, METRICS, EVENT_CATEGORIES, TABS, permitted, report_rows, period
 from commercial import (PLANS, allowed, feature_for_path, next_period, cents_from_amount,
                         signature_from_json, signature_polylines, PAYMENT_METHODS, EMPLOYMENT_STATUSES, TASK_STATUSES)
 from security_controls import (csrf_token, valid_csrf, local_redirect, matching_upload_signature,
@@ -427,6 +429,20 @@ class LivestockEvent(Base):
     animal = relationship("LivestockAnimal", back_populates="events")
 
 
+class LivestockProductionRecord(Base):
+    __tablename__ = "livestock_production_records"
+    id = Column(Integer, primary_key=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, index=True)
+    group_id = Column(Integer, ForeignKey("livestock.id"), nullable=False, index=True)
+    animal_id = Column(Integer, ForeignKey("livestock_animals.id"), nullable=True)
+    record_date = Column(Date, nullable=False)
+    metric = Column(String(50), nullable=False)
+    value = Column(Float, nullable=False)
+    unit = Column(String(20), nullable=False)
+    notes = Column(Text, default="")
+
+
+
 class MasterData(Base):
     __tablename__ = "master_data"
     id = Column(Integer, primary_key=True)
@@ -599,7 +615,7 @@ DEFAULT_MASTER_DATA = {
 
 FARM_SCOPED_MODELS = [
     Plot, CropCycle, CropWeeklyUpdate, CropApplication, Expense, Sale, Livestock,
-    LivestockAnimal, LivestockEvent, MasterData, Harvest, ProduceMovement,
+    LivestockAnimal, LivestockEvent, LivestockProductionRecord, MasterData, Harvest, ProduceMovement,
     InventoryItem, InventoryTransaction, Incident, KnowledgeArticle, WaterSource,
     Employee, EmployeeTask, AttendanceEntry, WagePayment
 ]
@@ -1019,13 +1035,57 @@ def calculate_livestock_event_changes(event_type: str, quantity: int, affected_s
     return q_change, male, female, unknown
 
 
+def valid_stock_change(group, changes, exclude_id=None):
+    selected=[e for e in group.events if e.id!=exclude_id or exclude_id is None]
+    base=[group.quantity or 0,group.male_count or 0,group.female_count or 0,group.unknown_count or 0]
+    base[3]+=max(0,base[0]-sum(base[1:]))
+    totals=[base[i]+sum((getattr(e,key) or 0) for e in selected)+changes[i]
+            for i,key in enumerate(("quantity_change","male_change","female_change","unknown_change"))]
+    return min(totals)>=0 and sum(totals[1:])==totals[0]
+
+
+def validate_livestock_event(db,group_id,event_date,event_type,animal_id,affected_sex,quantity,
+    birth_male,birth_female,birth_unknown,exclude=None):
+    group=db.query(Livestock).filter_by(id=group_id).with_for_update().first()
+    if not group:
+        raise HTTPException(404,"Livestock group not found.")
+    if group.status!="Active" and not exclude:
+        raise HTTPException(422,"This group is closed.")
+    if event_type not in set().union(*EVENT_CATEGORIES.values()) or affected_sex not in ("Male","Female","Unknown"):
+        raise HTTPException(422,"Invalid activity type or sex.")
+    if event_type=="Sale" and (not exclude or exclude.event_type!="Sale"):
+        raise HTTPException(422,"Record animal sales through Sales.")
+    d=parse_date(event_date)
+    if not d or d>date.today() or (group.acquisition_date and d<group.acquisition_date):
+        raise HTTPException(422,"Record a date between opening of the group and today.")
+    if min(quantity,birth_male,birth_female,birth_unknown)<0:
+        raise HTTPException(422,"Counts cannot be negative.")
+    animal=db.get(LivestockAnimal,to_int(animal_id,None)) if animal_id else None
+    if animal_id and (not animal or animal.group_id!=group_id):
+        raise HTTPException(404,"Animal not found in this group.")
+    if animal and not exclude and animal.status!="Active":
+        raise HTTPException(422,"Select an active animal.")
+    if animal and event_type in ("Mating","Pregnancy","Birth") and animal.sex!="Female":
+        raise HTTPException(422,"Select a female animal for individual breeding records.")
+    if event_type in ("Purchase","Transfer In","Transfer Out","Death","Sale"):
+        if quantity<1 or (animal and quantity!=1):
+            raise HTTPException(422,"Enter a positive headcount; an individual movement must be one animal.")
+    if event_type=="Birth" and birth_male+birth_female+birth_unknown<1:
+        raise HTTPException(422,"Enter at least one recorded live offspring.")
+    changes=calculate_livestock_event_changes(event_type,quantity,animal.sex if animal else affected_sex,
+        birth_male,birth_female,birth_unknown)
+    if (event_type in EVENT_CATEGORIES["movements"] or (exclude and exclude.quantity_change)) and not valid_stock_change(group,changes,exclude.id if exclude else None):
+        raise HTTPException(422,"The movement would create an invalid group or sex-specific balance. Check the opening count and previous movements.")
+    return animal
+
+
 def sync_animal_from_events(db, animal: LivestockAnimal | None):
     if not animal:
         return
     status = animal.status or "Active"
-    pregnancy = "Not Pregnant"
-    mating_date = None
-    expected_birth = None
+    pregnancy = animal.pregnancy_status or "Not Pregnant"
+    mating_date = animal.mating_date
+    expected_birth = animal.expected_birth_date
     last_birth = animal.last_birth_date
     events = db.query(LivestockEvent).filter(LivestockEvent.animal_id == animal.id).order_by(
         LivestockEvent.event_date.asc(), LivestockEvent.id.asc()).all()
@@ -1543,7 +1603,7 @@ def reports(request: Request, months: int = 6):
             ("Livestock groups", (group_count := db.query(Livestock).filter(Livestock.farm_id == farm.id).count()) > 0, group_count),
             ("Inventory register", (item_count := db.query(InventoryItem).filter(InventoryItem.farm_id == farm.id).count()) > 0, item_count),
         ]
-        return templates.TemplateResponse(request, "reports.html", ctx(request, farm=farm, fin=fin, evidence=evidence),
+        return templates.TemplateResponse(request, "reports.html", ctx(request, farm=farm, fin=fin, evidence=evidence, catalogue={k:r for k,r in REPORTS.items() if permitted(r,request.state.plan,request.state.role,allowed)}),
                                           headers={"Cache-Control": "no-store"})
 
 
@@ -1563,6 +1623,38 @@ def report_csv(months: int = 6):
             writer.writerow([csv_safe(v) for v in row])
         return Response(buf.getvalue(), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="fihay-farm-records.csv"', "Cache-Control": "no-store"})
+
+
+@app.get("/reports/catalogue/{report_key}", response_class=HTMLResponse)
+def detailed_report(request: Request, report_key: str, start: date | None = None, end: date | None = None,
+                    group_id: str = "", format: str = "html"):
+    report = REPORTS.get(report_key)
+    if not report:
+        raise HTTPException(404,"Report not found.")
+    if not permitted(report, request.state.plan, request.state.role, allowed):
+        raise HTTPException(403,"This report is not included in your package or role.")
+    try:
+        start,end = period(date.today(),start,end)
+        group_id = int(group_id) if group_id else None
+    except ValueError as e:
+        raise HTTPException(422,str(e))
+    with SessionLocal() as db:
+        farm = current_farm(db)
+        groups = db.query(Livestock).filter_by(farm_id=farm.id).order_by(Livestock.batch_name).all() if report.category == "Animal production" else []
+        if group_id is not None and not any(g.id==group_id for g in groups):
+            raise HTTPException(404,"Livestock group not found.")
+        rows=report_rows(db,{m.__name__:m for m in FARM_SCOPED_MODELS},report,farm.id,start,end,group_id)
+        headings=[label for label,_ in report.columns]
+        if format=="csv":
+            buf=io.StringIO()
+            writer=csv.writer(buf)
+            writer.writerow(headings)
+            writer.writerows([csv_safe(v) for v in row] for row in rows)
+            return Response(buf.getvalue(),media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition":f'attachment; filename="fihay-{report_key}.csv"',"Cache-Control":"no-store"})
+        return templates.TemplateResponse(request,"report_detail.html",ctx(request,report=report,report_key=report_key,
+            headings=headings,rows=rows,start=start,end=end,groups=groups,group_id=group_id),headers={"Cache-Control":"no-store"})
+
 
 
 # -------------------- Plots --------------------
@@ -1842,7 +1934,8 @@ def sales(request: Request):
         stock = {c.id: produce_balance(db, c.id) for c in crops}
         return templates.TemplateResponse(request, "sales.html", ctx(request, rows=rows, crops=crops,
             livestock_groups=livestock_groups, animals=animals, stock=stock, edit_sale=None,
-            stock_error=request.query_params.get("stock_error", ""), livestock_error=request.query_params.get("livestock_error", "")))
+            stock_error=request.query_params.get("stock_error", ""), livestock_error=request.query_params.get("livestock_error", ""),
+            selected_group=to_int(request.query_params.get("livestock_group_id"),None), today=date.today()))
 
 
 def _attach_sale_effect(db, sale: Sale):
@@ -1856,13 +1949,19 @@ def _attach_sale_effect(db, sale: Sale):
                                    quantity_change=-abs(sale.quantity), unit=sale.unit,
                                    reference=sale.reference or f"SALE-{sale.id}", notes=sale.notes)
         db.add(movement); db.flush(); sale.produce_movement_id = movement.id
-    elif sale.sale_type == "Livestock" and sale.livestock_group_id:
-        group = db.get(Livestock, sale.livestock_group_id)
-        if not group or sale.quantity > group.current_total():
+    elif sale.sale_type == "Livestock":
+        group = db.query(Livestock).filter_by(id=sale.livestock_group_id).with_for_update().first()
+        if (not group or group.status!="Active" or not math.isfinite(sale.quantity) or sale.quantity<=0 or
+                not float(sale.quantity).is_integer() or sale.unit!="head" or sale.quantity > group.current_total()
+                or sale.sale_date>date.today()):
             raise ValueError("livestock")
         animal = db.get(LivestockAnimal, sale.livestock_animal_id) if sale.livestock_animal_id else None
+        if sale.livestock_animal_id and (not animal or animal.group_id!=group.id or animal.status!="Active" or sale.quantity!=1):
+            raise ValueError("livestock")
         sex = animal.sex if animal else (sale.livestock_sex or "Unknown")
-        qty = max(1, int(round(sale.quantity)))
+        qty = int(sale.quantity)
+        if not valid_stock_change(group,(-qty, -qty if sex=="Male" else 0,-qty if sex=="Female" else 0,-qty if sex=="Unknown" else 0)):
+            raise ValueError("livestock")
         q_change, m_change, f_change, u_change = calculate_livestock_event_changes("Sale", qty, sex, 0, 0, 0)
         event = LivestockEvent(group_id=group.id, animal_id=animal.id if animal else None,
                                event_date=sale.sale_date, event_type="Sale", affected_sex=sex,
@@ -1883,6 +1982,8 @@ def _detach_sale_effect(db, sale: Sale):
         old_animal = db.get(LivestockAnimal, row.animal_id) if row and row.animal_id else None
         if row: db.delete(row)
         db.flush()
+        if old_animal and old_animal.status=="Sold":
+            old_animal.status="Active"
         sync_animal_from_events(db, old_animal)
         sale.livestock_event_id = None
 
@@ -1971,7 +2072,12 @@ def update_sale(sale_id: int, sale_date: str = Form(...), sale_type: str = Form(
 
 # -------------------- Livestock --------------------
 @app.get("/livestock", response_class=HTMLResponse)
-def livestock(request: Request):
+def livestock(request: Request, months: int = 6):
+    return livestock_monitoring(request, months)
+
+
+@app.get("/livestock/groups", response_class=HTMLResponse)
+def livestock_groups_page(request: Request):
     with SessionLocal() as db:
         rows = db.query(Livestock).order_by(Livestock.batch_name).all()
         return templates.TemplateResponse(request, "livestock.html", ctx(request, rows=rows, edit_group=None))
@@ -1987,7 +2093,15 @@ def livestock_monitoring(request: Request, months: int = 6):
             selectinload(Livestock.animals), selectinload(Livestock.events)
         ).order_by(Livestock.species, Livestock.batch_name).all()
         data = monitoring(groups, date.today(), months)
-        return templates.TemplateResponse(request, "animal_monitoring.html", ctx(request, m=data))
+        measurements=db.query(LivestockProductionRecord).filter(LivestockProductionRecord.farm_id==farm.id,
+            LivestockProductionRecord.record_date>=data["first"],LivestockProductionRecord.record_date<=data["today"]).order_by(
+            LivestockProductionRecord.record_date.desc(),LivestockProductionRecord.id.desc()).all()
+        totals={}
+        for r in measurements:
+            if r.metric not in ("Individual weight","Group average weight"):
+                totals[(r.metric,r.unit)]=totals.get((r.metric,r.unit),0)+r.value
+        return templates.TemplateResponse(request, "animal_monitoring.html", ctx(request, m=data,
+            production_totals=sorted(totals.items()), measurement_count=len(measurements), groups=groups))
 
 
 @app.post("/livestock")
@@ -2002,7 +2116,7 @@ def add_livestock(batch_name: str = Form(...), species: str = Form(...), breed: 
                          unknown_count=max(0, unknown_count), acquisition_date=parse_date(acquisition_date),
                          status=status, notes=notes))
         db.commit()
-    return RedirectResponse("/livestock", status_code=303)
+    return RedirectResponse("/livestock/groups", status_code=303)
 
 
 @app.get("/livestock/{group_id}/edit", response_class=HTMLResponse)
@@ -2026,20 +2140,82 @@ def update_livestock(group_id: int, batch_name: str = Form(...), species: str = 
             row.male_count, row.female_count, row.unknown_count = max(0, male_count), max(0, female_count), max(0, unknown_count)
             row.acquisition_date, row.status, row.notes = parse_date(acquisition_date), status, notes
             db.commit()
-    return RedirectResponse("/livestock", status_code=303)
+    return RedirectResponse("/livestock/groups", status_code=303)
+
+
+def render_livestock_group(db,request,group_id,tab="overview",edit_animal=None,edit_event=None,edit_measurement=None):
+    group = db.get(Livestock,group_id)
+    if not group:
+        raise HTTPException(404,"Livestock group not found.")
+    animals=db.query(LivestockAnimal).filter_by(group_id=group_id).order_by(LivestockAnimal.animal_code).all()
+    events=db.query(LivestockEvent).filter_by(group_id=group_id).order_by(LivestockEvent.event_date.desc(),LivestockEvent.id.desc()).all()
+    if tab not in TABS:
+        tab="overview"
+    if tab in EVENT_CATEGORIES:
+        events=[e for e in events if e.event_type in EVENT_CATEGORIES[tab]]
+    measurements=db.query(LivestockProductionRecord).filter_by(group_id=group_id).order_by(
+        LivestockProductionRecord.record_date.desc(),LivestockProductionRecord.id.desc()).all()
+    metrics={k:v for k,v in METRICS.items() if v[1] is None or group.species.lower().strip() in v[1]}
+    return templates.TemplateResponse(request,"livestock_detail.html",ctx(request,group=group,animals=animals,
+        events=events,edit_animal=edit_animal,edit_event=edit_event,today=date.today(),tab=tab,
+        measurements=measurements, metrics=metrics,edit_measurement=edit_measurement,
+        animal_names={a.id:a.animal_code for a in animals},event_types=EVENT_CATEGORIES.get(tab,()),
+        group_monitor=monitoring([group],date.today())))
 
 
 @app.get("/livestock/{group_id}", response_class=HTMLResponse)
-def livestock_detail(group_id: int, request: Request):
+def livestock_detail(group_id: int, request: Request, tab: str="overview"):
     with SessionLocal() as db:
-        group = db.get(Livestock, group_id)
+        return render_livestock_group(db,request,group_id,tab)
+
+
+@app.get("/livestock/{group_id}/production/{record_id}/edit",response_class=HTMLResponse)
+def edit_production(request:Request,group_id:int,record_id:int):
+    with SessionLocal() as db:
+        record=db.get(LivestockProductionRecord,record_id)
+        if not record or record.group_id!=group_id:
+            raise HTTPException(404,"Production measurement not found.")
+        return render_livestock_group(db,request,group_id,"production",edit_measurement=record)
+
+
+@app.post("/livestock/{group_id}/production")
+@app.post("/livestock/{group_id}/production/{record_id}/edit")
+def add_production(group_id: int, record_date: date=Form(...), metric: str=Form(...),
+                   value: float=Form(...), animal_id: int | None=Form(None), notes: str=Form(""),
+                   record_id:int|None=None):
+    with SessionLocal() as db:
+        group=db.get(Livestock,group_id)
         if not group:
-            return RedirectResponse("/livestock", status_code=303)
-        animals = db.query(LivestockAnimal).filter(LivestockAnimal.group_id == group_id).order_by(LivestockAnimal.animal_code).all()
-        events = db.query(LivestockEvent).filter(LivestockEvent.group_id == group_id).order_by(
-            LivestockEvent.event_date.desc(), LivestockEvent.id.desc()).all()
-        return templates.TemplateResponse(request, "livestock_detail.html", ctx(request, group=group, animals=animals,
-            events=events, edit_animal=None, edit_event=None, today=date.today()))
+            raise HTTPException(404,"Livestock group not found.")
+        if group.status!="Active":
+            raise HTTPException(422,"Production can only be recorded for an active group.")
+        if metric not in METRICS or (METRICS[metric][1] is not None and group.species.lower().strip() not in METRICS[metric][1]):
+            raise HTTPException(422,"Select a measurement applicable to this species.")
+        unit=METRICS[metric][0]
+        if not math.isfinite(value) or value<0 or value>100000000 or (unit=="egg" and not value.is_integer()):
+            raise HTTPException(422,"Enter a valid non-negative measurement; egg counts must be whole numbers.")
+        if record_date>date.today() or (group.acquisition_date and record_date<group.acquisition_date):
+            raise HTTPException(422,"The record date must be between the group's opening date and today.")
+        animal=db.get(LivestockAnimal,animal_id) if animal_id else None
+        if animal_id and (not animal or animal.group_id!=group.id or animal.status!="Active"):
+            raise HTTPException(404,"Active animal not found in this group.")
+        if metric=="Individual weight" and (not animal or value<=0):
+            raise HTTPException(422,"Select an individual animal and enter a positive weight.")
+        if metric!="Individual weight" and animal:
+            raise HTTPException(422,"This measurement must be recorded at group level.")
+        if metric=="Group average weight" and value<=0:
+            raise HTTPException(422,"Weight must be positive.")
+        if record_id is not None:
+            record=db.get(LivestockProductionRecord,record_id)
+            if not record or record.group_id!=group.id:
+                raise HTTPException(404,"Production measurement not found.")
+            record.animal_id=animal.id if animal else None
+            record.record_date,record.metric,record.value,record.unit,record.notes=record_date,metric,value,unit,notes[:2000]
+        else:
+            db.add(LivestockProductionRecord(group_id=group.id,animal_id=animal.id if animal else None,
+                record_date=record_date,metric=metric,value=value,unit=unit,notes=notes[:2000]))
+        db.commit()
+    return RedirectResponse(f"/livestock/{group_id}?tab=production",status_code=303)
 
 
 @app.post("/livestock/{group_id}/animals")
@@ -2048,22 +2224,30 @@ def add_livestock_animal(group_id: int, animal_code: str = Form(...), sex: str =
                          pregnancy_status: str = Form("Not Pregnant"), dam: str = Form(""), sire: str = Form(""),
                          notes: str = Form("")):
     with SessionLocal() as db:
+        group=db.query(Livestock).filter_by(id=group_id).with_for_update().first()
+        if not group:
+            raise HTTPException(404,"Livestock group not found.")
+        if group.status!="Active":
+            raise HTTPException(422,"The group is not active.")
+        animal_code=animal_code.strip()
+        if not animal_code or sex not in ("Male","Female","Unknown"):
+            raise HTTPException(422,"Enter a valid animal ID and sex.")
+        if db.query(LivestockAnimal).filter(LivestockAnimal.group_id==group_id,func.lower(LivestockAnimal.animal_code)==animal_code.lower()).first():
+            raise HTTPException(409,"This animal ID already exists in the group.")
         db.add(LivestockAnimal(group_id=group_id, animal_code=animal_code, sex=sex,
                                birth_or_acquired_date=parse_date(birth_or_acquired_date), status=status,
                                pregnancy_status=pregnancy_status, dam=dam, sire=sire, notes=notes))
         db.commit()
-    return RedirectResponse(f"/livestock/{group_id}", status_code=303)
+    return RedirectResponse(f"/livestock/{group_id}?tab=animals", status_code=303)
 
 
 @app.get("/livestock/{group_id}/animals/{animal_id}/edit", response_class=HTMLResponse)
 def edit_livestock_animal_page(group_id: int, animal_id: int, request: Request):
     with SessionLocal() as db:
-        group = db.get(Livestock, group_id)
-        animals = db.query(LivestockAnimal).filter(LivestockAnimal.group_id == group_id).order_by(LivestockAnimal.animal_code).all()
-        events = db.query(LivestockEvent).filter(LivestockEvent.group_id == group_id).order_by(LivestockEvent.event_date.desc()).all()
-        edit_animal = db.get(LivestockAnimal, animal_id)
-        return templates.TemplateResponse(request, "livestock_detail.html", ctx(request, group=group, animals=animals,
-            events=events, edit_animal=edit_animal, edit_event=None, today=date.today()))
+        animal=db.get(LivestockAnimal,animal_id)
+        if not animal or animal.group_id!=group_id:
+            raise HTTPException(404,"Animal not found in this group.")
+        return render_livestock_group(db,request,group_id,"animals",edit_animal=animal)
 
 
 @app.post("/livestock/{group_id}/animals/{animal_id}/edit")
@@ -2078,7 +2262,7 @@ def update_livestock_animal(group_id: int, animal_id: int, animal_code: str = Fo
             row.birth_or_acquired_date, row.status = parse_date(birth_or_acquired_date), status
             row.pregnancy_status, row.dam, row.sire, row.notes = pregnancy_status, dam, sire, notes
             db.commit()
-    return RedirectResponse(f"/livestock/{group_id}", status_code=303)
+    return RedirectResponse(f"/livestock/{group_id}?tab=animals", status_code=303)
 
 
 @app.post("/livestock/{group_id}/events")
@@ -2090,10 +2274,8 @@ def add_livestock_event(group_id: int, event_date: str = Form(...), event_type: 
                         birth_male: int = Form(0), birth_female: int = Form(0), birth_unknown: int = Form(0),
                         cause_of_death: str = Form(""), outcome_status: str = Form(""), notes: str = Form("")):
     with SessionLocal() as db:
-        animal = db.get(LivestockAnimal, int(animal_id)) if animal_id else None
-        if animal and animal.group_id != group_id:
-            animal = None
-        sex = animal.sex if animal and affected_sex == "Unknown" else affected_sex
+        animal=validate_livestock_event(db,group_id,event_date,event_type,animal_id,affected_sex,quantity,birth_male,birth_female,birth_unknown)
+        sex=animal.sex if animal else affected_sex
         gest = to_int(gestation_days, None) if gestation_days != "" else None
         mdate = parse_date(mating_date)
         exp_birth = parse_date(expected_birth_date)
@@ -2115,18 +2297,20 @@ def add_livestock_event(group_id: int, event_date: str = Form(...), event_type: 
         db.flush()
         sync_animal_from_events(db, animal)
         db.commit()
-    return RedirectResponse(f"/livestock/{group_id}", status_code=303)
+    tab=next((k for k,v in EVENT_CATEGORIES.items() if event_type in v),"overview")
+    return RedirectResponse(f"/livestock/{group_id}?tab={tab}", status_code=303)
 
 
 @app.get("/livestock/{group_id}/events/{event_id}/edit", response_class=HTMLResponse)
 def edit_livestock_event_page(group_id: int, event_id: int, request: Request):
     with SessionLocal() as db:
-        group = db.get(Livestock, group_id)
-        animals = db.query(LivestockAnimal).filter(LivestockAnimal.group_id == group_id).order_by(LivestockAnimal.animal_code).all()
-        events = db.query(LivestockEvent).filter(LivestockEvent.group_id == group_id).order_by(LivestockEvent.event_date.desc()).all()
-        edit_event = db.get(LivestockEvent, event_id)
-        return templates.TemplateResponse(request, "livestock_detail.html", ctx(request, group=group, animals=animals,
-            events=events, edit_animal=None, edit_event=edit_event, today=date.today()))
+        event=db.get(LivestockEvent,event_id)
+        if not event or event.group_id!=group_id:
+            raise HTTPException(404,"Event not found in this group.")
+        if db.query(Sale).filter_by(livestock_event_id=event.id).first():
+            raise HTTPException(409,"Edit the linked sale in Sales to keep finance and stock aligned.")
+        tab=next((k for k,v in EVENT_CATEGORIES.items() if event.event_type in v),"overview")
+        return render_livestock_group(db,request,group_id,tab,edit_event=event)
 
 
 @app.post("/livestock/{group_id}/events/{event_id}/edit")
@@ -2141,10 +2325,10 @@ def update_livestock_event(group_id: int, event_id: int, event_date: str = Form(
         row = db.get(LivestockEvent, event_id)
         if row and row.group_id == group_id:
             old_animal = db.get(LivestockAnimal, row.animal_id) if row.animal_id else None
-            animal = db.get(LivestockAnimal, int(animal_id)) if animal_id else None
-            if animal and animal.group_id != group_id:
-                animal = None
-            sex = animal.sex if animal and affected_sex == "Unknown" else affected_sex
+            if db.query(Sale).filter_by(livestock_event_id=row.id).first():
+                raise HTTPException(409,"Edit the linked sale through Sales.")
+            animal=validate_livestock_event(db,group_id,event_date,event_type,animal_id,affected_sex,quantity,birth_male,birth_female,birth_unknown,exclude=row)
+            sex=animal.sex if animal else affected_sex
             gest = to_int(gestation_days, None) if gestation_days != "" else None
             mdate = parse_date(mating_date)
             exp_birth = parse_date(expected_birth_date)
@@ -2161,11 +2345,13 @@ def update_livestock_event(group_id: int, event_id: int, event_date: str = Form(
             row.mating_date, row.gestation_days, row.expected_birth_date = mdate, gest, exp_birth
             row.birth_male, row.birth_female, row.birth_unknown = max(0, birth_male), max(0, birth_female), max(0, birth_unknown)
             row.cause_of_death, row.outcome_status, row.notes = cause_of_death, outcome_status, notes
+            db.flush()
             sync_animal_from_events(db, old_animal)
             if animal and (not old_animal or old_animal.id != animal.id):
                 sync_animal_from_events(db, animal)
             db.commit()
-    return RedirectResponse(f"/livestock/{group_id}", status_code=303)
+    tab=next((k for k,v in EVENT_CATEGORIES.items() if event_type in v),"overview")
+    return RedirectResponse(f"/livestock/{group_id}?tab={tab}", status_code=303)
 
 
 # -------------------- Water --------------------
