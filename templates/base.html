@@ -16,8 +16,8 @@
 <div class="workspace">
   <aside class="sidebar" id="workspaceNav">
     <a class="product-brand" href="/"><img src="/static/icon/fihay-icon.svg" width="42" height="42" alt=""><div><strong>FiHay</strong><span>Farm Manager</span></div></a>
-    <div class="farm-profile"><span class="farm-avatar">{{ (current_farm.name[:2] if current_farm else "FH")|upper }}</span><div><strong>{{ current_farm.name if current_farm else "Select a farm" }}</strong><small>{{ current_role or "Farm workspace" }}</small></div></div>
-    {% if farm_choices|length > 1 %}<form class="farm-switch" method="post" action="/switch-farm" data-no-offline-queue="true"><label for="farmSelect">Switch farm</label><select id="farmSelect" name="farm_id" onchange="this.form.submit()">{% for fid,fname,frole in farm_choices %}<option value="{{ fid }}" {% if current_farm and fid == current_farm.id %}selected{% endif %}>{{ fname }}</option>{% endfor %}</select></form>{% endif %}
+    <div class="farm-profile"><span class="farm-avatar">{{ (current_farm.name[:2] if current_farm else "FH")|upper }}</span><div><strong>{{ current_farm.name if current_farm else "Select a farm" }}</strong><small>{{ current_role or "Farm workspace" }} · {{ current_plan }}{% if subscription and subscription.status=="trial" %} trial{% endif %}</small></div></div>
+    {% if farm_choices|length > 1 %}<form class="farm-switch" method="post" action="/switch-farm" data-no-offline-queue="true"><input type="hidden" name="_csrf" value="{{ csrf_token(request) }}"><label for="farmSelect">Switch farm</label><select id="farmSelect" name="farm_id" onchange="this.form.submit()">{% for fid,fname,frole in farm_choices %}<option value="{{ fid }}" {% if current_farm and fid == current_farm.id %}selected{% endif %}>{{ fname }}</option>{% endfor %}</select></form>{% endif %}
     <nav aria-label="Farm management" class="workspace-nav">
       <div class="nav-caption">Workspace</div>
       {{ navlink("/", "Overview", "▦") }}
@@ -28,22 +28,23 @@
       <div class="nav-caption">Business</div>
       {{ navlink("/sales", "Sales", "↗") }}
       {{ navlink("/expenses", "Expenses", "↘") }}
-      {{ navlink("/reports", "Finance readiness", "▤") }}
-      {{ navlink("/inventory", "Inventory", "▣") }}
+      {% if features.reports %}{{ navlink("/reports", "Finance readiness", "▤") }}{% endif %}
+      {% if features.operations %}{{ navlink("/inventory", "Inventory", "▣") }}
       {{ navlink("/water", "Water resources", "≈") }}
-      {{ navlink("/incidents", "Incidents", "!") }}
+      {{ navlink("/incidents", "Incidents", "!") }}{% endif %}
+      {% if features.employees and current_role in ["Owner","Manager","Platform Admin"] %}{{ navlink("/employees", "Employee records", "♙") }}{% endif %}
       <div class="nav-caption">Support & settings</div>
       {{ navlink("/help", "Farm help", "?") }}
       {% if current_role in ["Owner","Manager","Platform Admin"] %}{{ navlink("/admin/master-data", "Master data", "⚙") }}{{ navlink("/admin/users", "Users", "♙") }}{{ navlink("/admin/farm", "Farm settings", "⌂") }}{% endif %}
-      {% if current_user and current_user.is_system_admin %}{{ navlink("/platform/farms", "All farms", "▦") }}{% endif %}
-      {{ navlink("/account", "My account", "●") }}
+      {% if current_user and current_user.is_system_admin %}{{ navlink("/platform/farms", "All farms", "▦") }}{{ navlink("/platform/subscriptions", "Subscriptions", "▤") }}{% endif %}
+      {{ navlink("/subscription", "My package", "▤") }}{{ navlink("/account", "My account", "●") }}
       {{ navlink("/logout", "Sign out", "↪") }}
     </nav>
     <div class="sidebar-foot">FiHay Plains <small>Agri-Tech Division</small></div>
   </aside>
   <div class="workspace-main">
     <header class="workspace-top"><button type="button" class="workspace-menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="workspaceNav">☰</button><div class="workspace-context"><strong>{{ current_farm.name if current_farm else "FiHay Farm Manager" }}</strong><span>{{ current_farm.location if current_farm and current_farm.location else "Farm workspace" }}</span></div><a class="user-link" href="/account"><span class="user-avatar">{{ (current_user.full_name or current_user.email or "U")[0]|upper if current_user else "F" }}</span><span>{{ current_user.full_name or current_user.email if current_user else "Account" }}</span></a></header>
-    <main class="container" id="main-content">{% block content %}{% endblock %}</main>
+    <main class="container" id="main-content">{% if not subscription_current %}<div class="warning">Your subscription has expired. View or export your records, or contact FiHay to renew. <a href="/subscription">My package</a></div>{% endif %}{% block content %}{% endblock %}</main>
     <footer>FiHay Farm Manager · FiHay Plains Agri-Tech Division</footer>
   </div>
 </div>
@@ -52,7 +53,7 @@ const menu=document.querySelector('.workspace-menu'); const side=document.getEle
 if(menu&&side){menu.addEventListener('click',()=>{const open=side.classList.toggle('is-open');menu.setAttribute('aria-expanded',String(open));}); document.addEventListener('keydown',e=>{if(e.key==='Escape'){side.classList.remove('is-open');menu.setAttribute('aria-expanded','false');}});}
 </script>
 <script>window.FIHAY_USER_ID={{ current_user.id if current_user else 'null' }};window.FIHAY_FARM_ID={{ current_farm.id if current_farm else 'null' }};window.FIHAY_FARM_NAME={{ (current_farm.name if current_farm else '')|tojson }};</script>
-<script src="/static/offline.js" defer></script>
+<script src="/static/offline.js?v=4" defer></script>
 <script>
 if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
 function bindHarvestCalc(formId){

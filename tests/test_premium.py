@@ -14,7 +14,7 @@ os.environ["ALLOW_REGISTRATION"] = "1"
 os.environ.pop("ADMIN_EMAIL", None)
 os.environ.pop("ADMIN_PASSWORD", None)
 
-from fastapi.testclient import TestClient
+from secure_test_client import SecureTestClient as TestClient
 from app import app, SessionLocal, Farm, FarmMembership, User
 from farm_analytics import month_start
 

@@ -1,7 +1,7 @@
 {% extends "base.html" %}{% block title %}Expenses • FiHay{% endblock %}{% block content %}
 <h1>Expenses</h1><p class="lead">Record what FiHay spends, link it to a crop where relevant, and attach the receipt.</p>
 <section class="card"><h2>{{ 'Edit expense' if edit_expense else 'Add expense' }}</h2>
-<form method="post" enctype="multipart/form-data" action="{{ '/expenses/' ~ edit_expense.id ~ '/edit' if edit_expense else '/expenses' }}" class="formgrid cols3">
+<form method="post" enctype="multipart/form-data" action="{{ '/expenses/' ~ edit_expense.id ~ '/edit' if edit_expense else '/expenses' }}" class="formgrid cols3"><input type="hidden" name="_csrf" value="{{ csrf_token(request) }}">
 <label>Date<input name="expense_date" type="date" value="{{ edit_expense.expense_date if edit_expense else '' }}" required></label>
 <label>Category<select name="category" required>{% for x in master.get('Expense Category',[]) %}<option {% if edit_expense and edit_expense.category==x %}selected{% endif %}>{{ x }}</option>{% endfor %}</select></label>
 <label>Amount (P)<input name="amount" type="number" step="0.01" min="0" value="{{ edit_expense.amount if edit_expense else '' }}" required></label>

@@ -1,7 +1,7 @@
 {% extends "base.html" %}{% block title %}Crops • FiHay{% endblock %}{% block content %}
 <h1>Crop Production</h1><p class="lead">Each crop cycle keeps its planting plan, weekly progress, fertiliser/pesticide history, expenses and sales together.</p>
 <section class="card"><h2>{{ 'Edit crop cycle' if edit_crop else 'Add crop cycle' }}</h2>
-<form id="crop-form" method="post" action="{{ '/crops/' ~ edit_crop.id ~ '/edit' if edit_crop else '/crops' }}" class="formgrid cols3">
+<form id="crop-form" method="post" action="{{ '/crops/' ~ edit_crop.id ~ '/edit' if edit_crop else '/crops' }}" class="formgrid cols3"><input type="hidden" name="_csrf" value="{{ csrf_token(request) }}">
 <label>Crop<input name="crop" list="crop-master" value="{{ edit_crop.crop if edit_crop else '' }}" placeholder="e.g. Watermelon" required><datalist id="crop-master">{% for x in master.get('Crop',[]) %}<option value="{{x}}">{% endfor %}</datalist></label>
 <label>Variety<input name="variety" value="{{ edit_crop.variety if edit_crop else '' }}" placeholder="e.g. Crimson Sweet"></label>
 <label>Area (ha)<input name="area_ha" type="number" step="0.01" min="0" value="{{ edit_crop.area_ha if edit_crop else '' }}"></label>

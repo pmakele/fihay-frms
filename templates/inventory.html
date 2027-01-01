@@ -2,7 +2,7 @@
 <h1>Farm Inventory</h1><p class="lead">Tools, equipment and consumable stock: what FiHay owns, where it is and how much is available.</p>
 {% if low_stock %}<p class="warning"><strong>Low stock:</strong> {% for x in low_stock %}{{x.item_name}} ({{x.current_qty()}} {{x.unit}}){% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 <section class="card"><h2>{{'Edit item' if edit_item else 'Add inventory item'}}</h2>
-<form method="post" action="{{ '/inventory/' ~ edit_item.id ~ '/edit' if edit_item else '/inventory' }}" class="formgrid cols3">
+<form method="post" action="{{ '/inventory/' ~ edit_item.id ~ '/edit' if edit_item else '/inventory' }}" class="formgrid cols3"><input type="hidden" name="_csrf" value="{{ csrf_token(request) }}">
 <label>Item name<input name="item_name" value="{{edit_item.item_name if edit_item else ''}}" required placeholder="Spade / Feed / Drip tape"></label>
 <label>Category<select name="category"><option></option>{% for x in master.get('Inventory Category',[]) %}<option {% if edit_item and edit_item.category==x %}selected{% endif %}>{{x}}</option>{% endfor %}</select></label>
 <label>Type<select name="item_type"><option {% if edit_item and edit_item.item_type=='Durable' %}selected{% endif %}>Durable</option><option {% if edit_item and edit_item.item_type=='Consumable' %}selected{% endif %}>Consumable</option></select></label>

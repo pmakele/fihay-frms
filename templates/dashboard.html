@@ -1,11 +1,11 @@
 {% extends "base.html" %}{% block title %}Overview · FiHay Farm Manager{% endblock %}{% block content %}
 <section class="overview-head">
   <div><p class="eyebrow">Farm overview</p><h1>{{ farm.name }}</h1><p class="muted">{{ farm.location or "Farm workspace" }} · {{ "{:g}".format(farm.total_area_ha or 0) }} ha</p></div>
-  <div class="head-actions"><a href="/reports" class="btn-secondary">View reports</a>{% if current_role != "Viewer" %}<a href="/sales" class="btn-primary">+ Record sale</a>{% endif %}</div>
+  <div class="head-actions">{% if features.reports %}<a href="/reports" class="btn-secondary">View reports</a>{% endif %}{% if current_role != "Viewer" %}<a href="/sales" class="btn-primary">+ Record sale</a>{% endif %}</div>
 </section>
 <div class="period-row"><div><h2>Business performance</h2><span class="muted">{{ fin.first.strftime("%d %b %Y") }} – {{ fin.last.strftime("%d %b %Y") }}</span></div><form method="get" action="/" class="period-form"><label for="months">Period</label><select id="months" name="months" onchange="this.form.submit()">{% for m in [3,6,12] %}<option value="{{ m }}" {% if m==fin.months %}selected{% endif %}>Last {{ m }} months</option>{% endfor %}</select><noscript><button type="submit">Apply</button></noscript></form></div>
 {% include "_financial_cards.html" %}
-<div class="quick-actions">{% if current_role != "Viewer" %}<a href="/expenses">+ Expense</a><a href="/harvests">+ Harvest</a><a href="/crops">+ Crop cycle</a><a href="/livestock/monitoring">Animal production</a>{% endif %}<a href="/reports">Prepare financing records</a><a href="/help">Farm help</a></div>
+<div class="quick-actions">{% if current_role != "Viewer" %}<a href="/expenses">+ Expense</a><a href="/harvests">+ Harvest</a><a href="/crops">+ Crop cycle</a><a href="/livestock/monitoring">Animal production</a>{% endif %}{% if features.reports %}<a href="/reports">Prepare financing records</a>{% endif %}<a href="/help">Farm help</a>{% if features.employees and current_role in ["Owner","Manager","Platform Admin"] %}<a href="/employees">Employee records</a>{% endif %}</div>
 <div class="dashboard-grid">
   <section class="card chart-card">{% include "_financial_chart.html" %}<div class="chart-footer"><span>Outstanding for selected sales</span><strong>P{{ "{:,.2f}".format(fin.outstanding) }}</strong><a href="/sales">Sales register →</a></div></section>
   <section class="card priority-card"><div class="section-title"><h2>Needs attention</h2><span class="tag">{{ alert_count + low_stock_count + open_incidents }}</span></div>
@@ -19,8 +19,8 @@
 <div class="cards operations">
   <a class="card operation" href="/crops"><span>Active crop cycles</span><strong>{{ active_crops }}</strong><small>Planned through harvesting →</small></a>
   <a class="card operation" href="/livestock/monitoring"><span>Animals in active groups</span><strong>{{ livestock_qty }}</strong><small>Production monitoring →</small></a>
-  <a class="card operation" href="/inventory"><span>Inventory items</span><strong>{{ inventory_count }}</strong><small>{{ low_stock_count }} low-stock alerts →</small></a>
-  <a class="card operation" href="/incidents"><span>Open incidents</span><strong>{{ open_incidents }}</strong><small>Incident register →</small></a>
+  {% if features.operations %}<a class="card operation" href="/inventory"><span>Inventory items</span><strong>{{ inventory_count }}</strong><small>{{ low_stock_count }} low-stock alerts →</small></a>
+  <a class="card operation" href="/incidents"><span>Open incidents</span><strong>{{ open_incidents }}</strong><small>Incident register →</small></a>{% endif %}
 </div>
 <div class="grid2">
 <section class="card"><div class="section-title"><h2>Crop operations</h2><a href="/crops">View crops →</a></div>{% for c in crop_progress %}<div class="crop-row"><div><a href="/crops/{{ c.cycle.id }}"><strong>{{ c.cycle.crop }}</strong></a><small>{{ c.cycle.status }} · {{ c.cycle.area_ha or 0 }} ha{% if c.cycle.expected_harvest_date %} · expected {{ c.cycle.expected_harvest_date.strftime('%d %b %Y') }}{% endif %}</small></div>{% if c.percent is not none %}<div class="progress" aria-label="Planned cultivation time elapsed: {{ c.percent }} percent"><i style="width:{{ c.percent }}%"></i></div><small>{{ c.percent }}% of planned time elapsed</small>{% else %}<small>No scheduled harvest date</small>{% endif %}</div>{% else %}<p class="empty">No active crop cycles. Add a crop to track its production dates.</p>{% endfor %}</section>

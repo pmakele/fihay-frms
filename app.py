@@ -12,20 +12,28 @@ import hmac
 import secrets
 import json
 import logging
+import time
+import tempfile
 import re
 import csv
 import io
 from farm_analytics import summary, month_start, csv_safe
 from animal_monitoring import monitoring
+from commercial import (PLANS, allowed, feature_for_path, next_period, cents_from_amount,
+                        signature_from_json, signature_polylines, PAYMENT_METHODS, EMPLOYMENT_STATUSES, TASK_STATUSES)
+from security_controls import (csrf_token, valid_csrf, local_redirect, matching_upload_signature,
+                               MAX_UPLOAD_BYTES, UNSAFE_METHODS, can_manage_membership)
 from password_recovery import token_digest, credential_version, session_stamp, mail_configured, recovery_url, send_email
 from contextvars import ContextVar
 
-from fastapi import FastAPI, File, Form, Request, UploadFile, BackgroundTasks
+from fastapi import FastAPI, File, Form, Request, UploadFile, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
-from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, text, event
+from starlette.background import BackgroundTask
+from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, text, event, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker, with_loader_criteria, Session, selectinload
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -78,6 +86,13 @@ class PasswordResetToken(Base):
     used_at = Column(DateTime, nullable=True)
 
 
+class AuthenticationAttempt(Base):
+    __tablename__ = "authentication_attempt_buckets"
+    bucket_key = Column(String(64), primary_key=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    expires_at = Column(Integer, nullable=False, index=True)
+
+
 class FarmMembership(Base):
     __tablename__ = "farm_memberships"
     __table_args__ = (UniqueConstraint("user_id", "farm_id", name="uq_user_farm"),)
@@ -97,6 +112,107 @@ class Farm(Base):
     location = Column(String(150), default="")
     total_area_ha = Column(Float, default=0)
     notes = Column(Text, default="")
+
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+    id = Column(Integer, primary_key=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True)
+    plan = Column(String(32), nullable=False)
+    status = Column(String(20), nullable=False)
+    billing = Column(String(20), nullable=False)
+    starts_on = Column(Date, nullable=False)
+    expires_on = Column(Date, nullable=False)
+    requested_plan = Column(String(32), default="")
+    requested_billing = Column(String(20), default="")
+    payment_reference = Column(String(160), default="")
+    custom_farms = Column(Integer, nullable=True)
+    custom_users = Column(Integer, nullable=True)
+
+
+class SubscriptionFarm(Base):
+    __tablename__ = "subscription_farms"
+    farm_id = Column(Integer, ForeignKey("farms.id"), primary_key=True)
+    subscription_id = Column(Integer, ForeignKey("subscriptions.id"), nullable=False, index=True)
+
+
+class Employee(Base):
+    __tablename__ = "employees"
+    __table_args__ = (UniqueConstraint("farm_id","employee_code", name="uq_employee_farm_code"),)
+    id = Column(Integer, primary_key=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, index=True)
+    employee_code = Column(String(40), nullable=False)
+    full_name = Column(String(160), nullable=False)
+    phone = Column(String(50), default="")
+    job_role = Column(String(120), nullable=False)
+    start_date = Column(Date, nullable=False)
+    status = Column(String(20), nullable=False, default="Active")
+    employment_type = Column(String(50), default="")
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class EmployeeTask(Base):
+    __tablename__ = "employee_tasks"
+    id = Column(Integer, primary_key=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    due_date = Column(Date, nullable=False)
+    status = Column(String(30), default="Assigned", nullable=False)
+    notes = Column(Text, default="")
+
+
+class AttendanceEntry(Base):
+    __tablename__ = "employee_attendance"
+    __table_args__ = (UniqueConstraint("employee_id","work_date",name="uq_employee_work_day"),)
+    id = Column(Integer, primary_key=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+    work_date = Column(Date, nullable=False)
+    minutes = Column(Integer, nullable=False)
+    status = Column(String(30), nullable=False)
+    notes = Column(Text, default="")
+
+
+class WagePayment(Base):
+    __tablename__ = "employee_wage_payments"
+    __table_args__ = (UniqueConstraint("farm_id","receipt_reference",name="uq_farm_wage_receipt"),)
+    id = Column(Integer, primary_key=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+    receipt_reference = Column(String(80), nullable=False)
+    employee_name = Column(String(160), nullable=False)
+    period_start = Column(Date, nullable=False)
+    period_end = Column(Date, nullable=False)
+    payment_date = Column(Date, nullable=False)
+    amount_cents = Column(Integer, nullable=False)
+    method = Column(String(40), nullable=False)
+    payment_reference = Column(String(120), default="")
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    approval_required = Column(Integer, nullable=False, default=0)
+    approved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    signer_name = Column(String(160), default="")
+    signature = Column(Text, default="")
+    signed_at = Column(DateTime, nullable=True)
+    witnessed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    voided_at = Column(DateTime, nullable=True)
+    void_reason = Column(String(200), default="")
+    voided_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+
+    @property
+    def state(self):
+        if self.voided_at:
+            return "Voided"
+        if self.signed_at:
+            return "Signed"
+        if self.approval_required and not self.approved_at:
+            return "Awaiting approval"
+        return "Awaiting worker signature"
+
 
 
 class Plot(Base):
@@ -484,7 +600,8 @@ DEFAULT_MASTER_DATA = {
 FARM_SCOPED_MODELS = [
     Plot, CropCycle, CropWeeklyUpdate, CropApplication, Expense, Sale, Livestock,
     LivestockAnimal, LivestockEvent, MasterData, Harvest, ProduceMovement,
-    InventoryItem, InventoryTransaction, Incident, KnowledgeArticle, WaterSource
+    InventoryItem, InventoryTransaction, Incident, KnowledgeArticle, WaterSource,
+    Employee, EmployeeTask, AttendanceEntry, WagePayment
 ]
 
 
@@ -504,13 +621,37 @@ def _tenant_filter(execute_state):
 
 
 @event.listens_for(Session, "before_flush")
-def _set_tenant_on_new(session, flush_context, instances):
+def _enforce_tenant_on_writes(session, flush_context, instances):
     farm_id = CURRENT_FARM_ID.get()
     if not farm_id:
+        # Public onboarding seeds master data for its newly-created farm using
+        # an explicit server-selected farm_id, not a client-supplied value.
         return
-    for obj in session.new:
-        if type(obj) in FARM_SCOPED_MODELS and getattr(obj, "farm_id", None) in (None, 0):
+    scoped_tables = {model.__table__.name: model.__table__ for model in FARM_SCOPED_MODELS}
+    for obj in list(session.new) + list(session.dirty) + list(session.deleted):
+        if type(obj) not in FARM_SCOPED_MODELS:
+            continue
+        if obj in session.new and getattr(obj, "farm_id", None) in (None, 0):
             obj.farm_id = farm_id
+        if obj.farm_id != farm_id:
+            raise HTTPException(status_code=403, detail="Farm ownership mismatch.")
+        if obj in session.deleted:
+            continue
+        # A scoped child cannot point to another farm's parent, even if its
+        # own farm_id is correct. The scoped predicate is explicit in SQL.
+        for column in obj.__table__.columns:
+            value = getattr(obj, column.key)
+            if value is None:
+                continue
+            for foreign_key in column.foreign_keys:
+                parent = foreign_key.column.table
+                if parent.name not in scoped_tables:
+                    continue
+                same_farm = session.execute(
+                    select(parent.c.id).where(foreign_key.column == value, parent.c.farm_id == farm_id)
+                ).scalar_one_or_none()
+                if same_farm is None:
+                    raise HTTPException(status_code=404, detail="Referenced farm record not found.")
 
 
 def seed_master_data(db, farm_id: int):
@@ -524,7 +665,7 @@ def seed_master_data(db, farm_id: int):
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
-    rounds = 310_000
+    rounds = 600_000
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, rounds)
     return f"pbkdf2_sha256${rounds}${base64.urlsafe_b64encode(salt).decode()}${base64.urlsafe_b64encode(digest).decode()}"
 
@@ -544,10 +685,87 @@ def verify_password(password: str, encoded: str) -> bool:
 
 Base.metadata.create_all(bind=engine)
 
+def subscription_for_farm(db, farm_id, lock=False):
+    if not farm_id:
+        return None
+    query = db.query(Subscription).join(SubscriptionFarm, SubscriptionFarm.subscription_id == Subscription.id).filter(SubscriptionFarm.farm_id == farm_id)
+    return query.with_for_update(of=Subscription).first() if lock else query.first()
 
-app = FastAPI(title="FiHay Farm Record Management System - Hosted Pilot")
+
+def subscription_farm_ids(db, subscription_id):
+    return [row[0] for row in db.query(SubscriptionFarm.farm_id).filter_by(subscription_id=subscription_id).all()]
+
+
+def subscription_user_ids(db, subscription_id, extra_farm_id=None):
+    ids = subscription_farm_ids(db, subscription_id)
+    if extra_farm_id and extra_farm_id not in ids: ids.append(extra_farm_id)
+    return {x[0] for x in db.query(FarmMembership.user_id).filter(FarmMembership.farm_id.in_(ids), FarmMembership.active == 1).distinct().all()}
+
+
+def start_trial(db, owner_id):
+    # One calendar month, no charge or payment collection. Trial unlocks Professional features.
+    start = date.today()
+    sub = Subscription(owner_id=owner_id, plan="Professional", status="trial", billing="trial", starts_on=start, expires_on=next_period(start))
+    db.add(sub); db.flush()
+    return sub
+
+
+def subscription_is_current(sub):
+    return sub is None or (sub.status in {"trial", "active"} and date.today() < sub.expires_on)
+
+
+def subscription_plan(sub):
+    return sub.plan if sub else "Existing"
+
+
+def subscription_limits(sub):
+    if sub.plan == "Enterprise":
+        return {"farms":sub.custom_farms or 1, "users":sub.custom_users or 1}
+    return PLANS[sub.plan]
+
+
+def require_employee_manager(request, feature="employees"):
+    if request.state.role not in {"Owner","Manager","Platform Admin"}:
+        raise HTTPException(403, "Only authorised farm managers can access employee records.")
+    if not allowed(getattr(request.state,"plan","Existing"), feature):
+        raise HTTPException(403, "This feature is not included in the current package.")
+
+
+def require_subscription_member_capacity(db, farm_id, user_id):
+    sub = subscription_for_farm(db,farm_id,lock=True)
+    if not sub:
+        return
+    users = subscription_user_ids(db,sub.id)
+    cap = subscription_limits(sub)["users"]
+    if cap is not None and len(users | {user_id}) > cap:
+        raise HTTPException(409,"Your package user limit has been reached. Contact FiHay to upgrade.")
+
+
+
+
+async def require_csrf(request: Request):
+    if request.method not in UNSAFE_METHODS:
+        return
+    supplied = request.headers.get("X-CSRF-Token")
+    if not supplied:
+        form = await request.form()
+        supplied = form.get("_csrf")
+    if not valid_csrf(request.session, supplied):
+        raise HTTPException(status_code=403, detail="Your session or form has expired. Refresh the page and try again.")
+    expected_farm = request.headers.get("X-FiHay-Farm-ID")
+    expected_user = request.headers.get("X-FiHay-User-ID")
+    if expected_farm is not None or expected_user is not None:
+        user = getattr(request.state, "user", None)
+        if (not user or expected_farm != str(getattr(request.state, "farm_id", None))
+                or expected_user != str(user.id)):
+            raise HTTPException(status_code=409, detail="Farm or user changed. Record not submitted.")
+
+
+app = FastAPI(title="FiHay Farm Manager",
+              dependencies=[Depends(require_csrf)], docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
+templates.env.globals["csrf_token"] = lambda request: csrf_token(request.session)
 
 PUBLIC_PATHS = {"/login", "/register", "/forgot-password", "/reset-password", "/health", "/manifest.webmanifest", "/sw.js"}
 
@@ -592,11 +810,24 @@ async def authentication_and_tenant(request: Request, call_next):
 
         active_membership = next((m for m in memberships if m.farm_id == active_farm_id), None)
         role = "Platform Admin" if user.is_system_admin else (active_membership.role if active_membership else "")
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and role == "Viewer" and path != "/switch-farm" and not path.startswith("/switch-farm/"):
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and role == "Viewer" and path not in {"/switch-farm", "/logout", "/account/profile", "/account/password"} and not path.startswith("/switch-farm/"):
             return JSONResponse({"detail": "This account has view-only access."}, status_code=403)
         if path.startswith("/admin/") and not user.is_system_admin and role not in {"Owner", "Manager"}:
             return RedirectResponse("/", status_code=303)
 
+        sub = subscription_for_farm(db, active_farm_id)
+        request.state.plan = subscription_plan(sub)
+        request.state.subscription = sub
+        request.state.subscription_current = subscription_is_current(sub)
+        feature = feature_for_path(path)
+        if feature and not allowed(request.state.plan, feature):
+            return JSONResponse({"detail":"This feature is not included in your package."}, status_code=403)
+        if path.startswith("/employees") and role not in {"Owner","Manager","Platform Admin"}:
+            return JSONResponse({"detail":"Employee and wage records are restricted to authorised farm managers."}, status_code=403)
+        if request.method in UNSAFE_METHODS and not request.state.subscription_current and not user.is_system_admin:
+            exempt = {"/logout","/account/profile","/account/password","/switch-farm","/subscription/request"}
+            if path not in exempt and not path.startswith("/switch-farm/"):
+                return JSONResponse({"detail":"Subscription expired. Your records remain available; contact FiHay to renew."}, status_code=403)
         request.state.user = user
         request.state.memberships = memberships
         request.state.farm_id = int(active_farm_id) if active_farm_id else None
@@ -612,13 +843,34 @@ async def authentication_and_tenant(request: Request, call_next):
 
 # SessionMiddleware is intentionally added after the auth middleware so the signed
 # session is available before tenant resolution runs.
+DEPLOYED = bool(os.getenv("RENDER")) or os.getenv("FIHAY_ENV", "").lower() == "production"
+SESSION_SECRET = os.getenv("SECRET_KEY", "")
+if DEPLOYED and (len(SESSION_SECRET) < 32 or os.getenv("COOKIE_SECURE", "1") != "1"):
+    raise RuntimeError("Production requires a strong SECRET_KEY and secure HTTPS cookies.")
+# A development-only random fallback prevents a publicly known signing key.
+SESSION_SECRET = SESSION_SECRET or secrets.token_urlsafe(48)
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "1" if DEPLOYED else "0") == "1"
 app.add_middleware(
-    SessionMiddleware,
-    secret_key=os.getenv("SECRET_KEY", "change-this-secret-before-production"),
-    same_site="lax",
-    https_only=os.getenv("COOKIE_SECURE", "0") == "1",
-    max_age=60 * 60 * 24 * 30,
+    SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax",
+    https_only=COOKIE_SECURE, max_age=60 * 60 * 24,
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; connect-src 'self'"
+    )
+    if COOKIE_SECURE:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
 
 
 def parse_date(value: str | None) -> Optional[date]:
@@ -642,6 +894,8 @@ def to_float(value, default=0.0):
 
 
 def master_dict():
+    if not CURRENT_FARM_ID.get():
+        return {}
     with SessionLocal() as db:
         rows = db.query(MasterData).filter(MasterData.active == 1).order_by(MasterData.category, MasterData.name).all()
         out = {}
@@ -673,6 +927,10 @@ def ctx(request: Request, **kwargs):
         "memberships": getattr(request.state, "memberships", []),
         "farm_choices": farm_choices,
         "current_role": getattr(request.state, "role", ""),
+        "current_plan": getattr(request.state, "plan", "Existing"),
+        "subscription": getattr(request.state, "subscription", None),
+        "subscription_current": getattr(request.state, "subscription_current", True),
+        "features": {f:allowed(getattr(request.state,"plan","Existing"), f) for f in ("reports","operations","employees","wages","multifarm","approvals")},
         **kwargs,
     }
 
@@ -713,9 +971,11 @@ async def save_receipt(upload: UploadFile | None):
         raise ValueError("Receipt must be JPG, JPEG, PNG, WEBP or PDF.")
     safe_name = f"{uuid4().hex}{ext}"
     path = RECEIPTS_DIR / safe_name
-    content = await upload.read()
-    if len(content) > 10 * 1024 * 1024:
+    content = await upload.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError("File is too large. Maximum size is 10 MB.")
+    if not matching_upload_signature(ext, content):
+        raise ValueError("File content does not match its extension.")
     path.write_bytes(content)
     return safe_name, Path(upload.filename).name
 
@@ -728,9 +988,11 @@ async def save_incident_attachment(upload: UploadFile | None):
         raise ValueError("Attachment must be JPG, JPEG, PNG, WEBP or PDF.")
     safe_name = f"{uuid4().hex}{ext}"
     path = INCIDENTS_DIR / safe_name
-    content = await upload.read()
-    if len(content) > 10 * 1024 * 1024:
+    content = await upload.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError("File is too large. Maximum size is 10 MB.")
+    if not matching_upload_signature(ext, content):
+        raise ValueError("File content does not match its extension.")
     path.write_bytes(content)
     return safe_name, Path(upload.filename).name
 
@@ -800,7 +1062,7 @@ def protected_receipt(filename: str):
     path = RECEIPTS_DIR / safe
     if not path.exists():
         return JSONResponse({"detail": "Not found"}, status_code=404)
-    return FileResponse(path)
+    return FileResponse(path, media_type="application/octet-stream", filename=safe)
 
 
 @app.get("/uploads/incidents/{filename}")
@@ -813,7 +1075,7 @@ def protected_incident_attachment(filename: str):
     path = INCIDENTS_DIR / safe
     if not path.exists():
         return JSONResponse({"detail": "Not found"}, status_code=404)
-    return FileResponse(path)
+    return FileResponse(path, media_type="application/octet-stream", filename=safe)
 
 
 # -------------------- Authentication / multi-farm --------------------
@@ -822,9 +1084,7 @@ def _normalise_email(value: str) -> str:
 
 
 def _safe_next(value: str | None) -> str:
-    if value and value.startswith("/") and not value.startswith("//"):
-        return value
-    return "/"
+    return local_redirect(value)
 
 
 @app.get("/api/context")
@@ -834,6 +1094,7 @@ def api_context(request: Request):
         "user_id": user.id if user else None,
         "farm_id": getattr(request.state, "farm_id", None),
         "farm_name": current_farm_name(getattr(request.state, "farm_id", None)),
+        "csrf_token": csrf_token(request.session),
     }
 
 
@@ -852,7 +1113,7 @@ def health():
             db.execute(text("SELECT 1"))
         return {"status": "ok", "database": "connected"}
     except Exception as exc:
-        return JSONResponse({"status": "error", "detail": str(exc)}, status_code=503)
+        return JSONResponse({"status": "error", "database": "unavailable"}, status_code=503)
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -862,9 +1123,39 @@ def login_page(request: Request, next: str = "/"):
     return templates.TemplateResponse(request, "login.html", {"request": request, "error": "", "next": _safe_next(next), "recovered": request.query_params.get("recovered") == "1"})
 
 
+def consume_auth_limit(request: Request, purpose: str, identity: str, account_limit: int, peer_limit: int):
+    # Persistent 15-minute buckets, atomically incremented on every attempt.
+    # The server-derived peer address is used; raw forwarded headers are ignored.
+    now = int(time.time())
+    window = now // 900
+    expires = (window + 1) * 900
+    peer = request.client.host if request.client else "unknown"
+    allowed = True
+    with SessionLocal() as db:
+        for scope, value, limit in (("account", identity[:255], account_limit), ("peer", peer, peer_limit)):
+            key = hmac.new(SESSION_SECRET.encode(), f"{purpose}:{scope}:{window}:{value}".encode(), hashlib.sha256).hexdigest()
+            attempts = db.execute(text(
+                "INSERT INTO authentication_attempt_buckets (bucket_key, attempts, expires_at) VALUES (:key, 1, :expires) "
+                "ON CONFLICT (bucket_key) DO UPDATE SET attempts = CASE "
+                "WHEN authentication_attempt_buckets.attempts < :cap THEN authentication_attempt_buckets.attempts + 1 "
+                "ELSE authentication_attempt_buckets.attempts END RETURNING attempts"
+            ), {"key": key, "expires": expires, "cap": limit + 1}).scalar_one()
+            allowed = allowed and attempts <= limit
+        # Bound storage; cleanup only occasionally.
+        if secrets.randbelow(50) == 0:
+            db.execute(text("DELETE FROM authentication_attempt_buckets WHERE expires_at < :now"), {"now": now})
+        db.commit()
+    if not allowed:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.",
+                            headers={"Retry-After": str(max(1, expires - now))})
+
+
 @app.post("/login", response_class=HTMLResponse)
 def login_submit(request: Request, email: str = Form(...), password: str = Form(...), next: str = Form("/")):
     email_n = _normalise_email(email)
+    consume_auth_limit(request, "login", email_n, 12, 60)
+    if len(email_n) > 255 or len(password) > 4096:
+        raise HTTPException(status_code=400, detail="Email or password is incorrect.")
     with SessionLocal() as db:
         user = db.query(User).filter(User.email == email_n, User.active == 1).first()
         if not user or not verify_password(password, user.password_hash):
@@ -941,6 +1232,7 @@ def forgot_password_page(request: Request):
 @app.post("/forgot-password", response_class=HTMLResponse)
 def forgot_password_submit(request: Request, background_tasks: BackgroundTasks, email: str = Form("")):
     normal = _normalise_email(email)
+    consume_auth_limit(request, "recovery", normal, 10, 50)
     if mail_configured() and 0 < len(normal) <= 255:
         background_tasks.add_task(request_reset_email, normal)
     return templates.TemplateResponse(request, "forgot_password.html", {
@@ -1013,7 +1305,8 @@ def register_submit(request: Request, full_name: str = Form(...), email: str = F
             "request": request, "error": "New farmer registration is currently closed.", "registration_closed": True
         }, status_code=403)
     email_n = _normalise_email(email)
-    if len(password) < 8:
+    consume_auth_limit(request, "register", email_n, 6, 30)
+    if not 8 <= len(password) <= 128:
         return templates.TemplateResponse(request, "register.html", {
             "request": request, "error": "Use a password with at least 8 characters.", "registration_closed": False,
             "full_name": full_name, "email": email_n, "farm_name": farm_name, "location": location, "total_area_ha": total_area_ha
@@ -1027,9 +1320,11 @@ def register_submit(request: Request, full_name: str = Form(...), email: str = F
         user = User(email=email_n, full_name=full_name.strip(), password_hash=hash_password(password), active=1)
         db.add(user); db.flush()
         farm = Farm(name=farm_name.strip(), location=location.strip(), total_area_ha=max(0, total_area_ha),
-                    notes="Created through FiHay FRMS hosted pilot registration")
+                    notes="Created through FiHay Farm Manager registration")
         db.add(farm); db.flush()
         db.add(FarmMembership(user_id=user.id, farm_id=farm.id, role="Owner", active=1))
+        sub = start_trial(db,user.id)
+        db.add(SubscriptionFarm(farm_id=farm.id, subscription_id=sub.id))
         seed_master_data(db, farm.id)
         db.commit()
         request.session.clear(); request.session["user_id"] = user.id; request.session["farm_id"] = farm.id; request.session["auth_stamp"] = session_stamp(user.password_hash)
@@ -1037,6 +1332,15 @@ def register_submit(request: Request, full_name: str = Form(...), email: str = F
 
 
 @app.get("/logout", response_class=HTMLResponse)
+def logout_confirmation(request: Request):
+    token = csrf_token(request.session)
+    return HTMLResponse('<!doctype html><html lang="en"><meta charset="utf-8"><title>Sign out</title>'
+        '<link rel="stylesheet" href="/static/style.css"><main class="container"><h1>Sign out of FiHay?</h1>'
+        '<form method="post" action="/logout"><input type="hidden" name="_csrf" value="' + token +
+        '"><button>Sign out</button></form><p><a href="/">Back to farm</a></p></main></html>')
+
+
+@app.post("/logout", response_class=HTMLResponse)
 def logout(request: Request):
     request.session.clear()
     return HTMLResponse("""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body><p>Signing out…</p><script>if(navigator.serviceWorker&&navigator.serviceWorker.controller){navigator.serviceWorker.controller.postMessage({type:'CLEAR_CACHE'});}setTimeout(()=>location.replace('/login'),250);</script></body></html>""")
@@ -1053,10 +1357,26 @@ def onboarding_submit(request: Request, farm_name: str = Form(...), location: st
     if not user:
         return RedirectResponse("/login", status_code=303)
     with SessionLocal() as db:
+        sub = db.query(Subscription).filter_by(owner_id=user.id).with_for_update().first()
+        if not sub:
+            # Existing clients remain unassigned until FiHay agrees a plan.
+            previous = db.query(FarmMembership).filter_by(user_id=user.id,role="Owner",active=1).first()
+            if previous:
+                raise HTTPException(409,"Confirm your subscription with FiHay before adding another farm.")
+            sub = start_trial(db,user.id)
+        cap = subscription_limits(sub)["farms"]
+        if not subscription_is_current(sub) or (cap is not None and len(subscription_farm_ids(db,sub.id))>=cap):
+            raise HTTPException(409,"Your plan does not allow another farm. Contact FiHay to upgrade.")
         farm = Farm(name=farm_name.strip(), location=location.strip(), total_area_ha=max(0, total_area_ha))
         db.add(farm); db.flush()
         db.add(FarmMembership(user_id=user.id, farm_id=farm.id, role="Owner", active=1))
-        seed_master_data(db, farm.id); db.commit(); request.session["farm_id"] = farm.id
+        db.add(SubscriptionFarm(farm_id=farm.id, subscription_id=sub.id))
+        token = CURRENT_FARM_ID.set(farm.id)
+        try:
+            seed_master_data(db, farm.id); db.commit()
+        finally:
+            CURRENT_FARM_ID.reset(token)
+        request.session["farm_id"] = farm.id
     return RedirectResponse("/", status_code=303)
 
 
@@ -1104,11 +1424,12 @@ def account_profile(request: Request, full_name: str = Form(...)):
 @app.post("/account/password", response_class=HTMLResponse)
 def account_password(request: Request, current_password: str = Form(...), new_password: str = Form(...)):
     user_id = getattr(request.state, "user", None).id
+    consume_auth_limit(request, "password-change", str(user_id), 12, 60)
     with SessionLocal() as db:
         user = db.get(User, user_id)
-        if not verify_password(current_password, user.password_hash):
+        if len(current_password) > 4096 or not verify_password(current_password, user.password_hash):
             return templates.TemplateResponse(request, "account.html", ctx(request, message="", error="Current password is incorrect."), status_code=400)
-        if len(new_password) < 8:
+        if not 8 <= len(new_password) <= 128:
             return templates.TemplateResponse(request, "account.html", ctx(request, message="", error="New password must have at least 8 characters."), status_code=400)
         user.password_hash = hash_password(new_password); db.commit()
         request.session["auth_stamp"] = session_stamp(user.password_hash)
@@ -1139,7 +1460,10 @@ def ensure_system_admin():
                         password_hash=hash_password(password), active=1, is_system_admin=1)
             db.add(user); db.commit()
         elif not user.is_system_admin:
-            user.is_system_admin = 1; db.commit()
+            if verify_password(password, user.password_hash):
+                user.is_system_admin = 1; db.commit()
+            else:
+                logging.getLogger("fihay.security").warning("Platform admin promotion refused: credentials did not match.")
 
 
 ensure_system_admin()
@@ -1173,9 +1497,9 @@ def dashboard(request: Request, months: int = 6):
         for group in groups:
             if group.status == "Active":
                 species[group.species] = species.get(group.species, 0) + group.current_total()
-        inventory_items = db.query(InventoryItem).filter(InventoryItem.farm_id == farm.id).options(selectinload(InventoryItem.transactions)).all()
+        inventory_items = db.query(InventoryItem).filter(InventoryItem.farm_id == farm.id).options(selectinload(InventoryItem.transactions)).all() if allowed(request.state.plan,"operations") else []
         low_stock = [item for item in inventory_items if item.min_stock_level is not None and item.available_qty() <= item.min_stock_level]
-        incidents = db.query(Incident).filter(Incident.farm_id == farm.id, Incident.status.in_(["Open", "Monitoring"])).order_by(Incident.incident_date.desc()).all()
+        incidents = db.query(Incident).filter(Incident.farm_id == farm.id, Incident.status.in_(["Open", "Monitoring"])).order_by(Incident.incident_date.desc()).all() if allowed(request.state.plan,"operations") else []
         health_events = db.query(LivestockEvent).filter(LivestockEvent.farm_id == farm.id,
             LivestockEvent.next_due_date.is_not(None), LivestockEvent.next_due_date <= today + timedelta(days=30)
         ).options(selectinload(LivestockEvent.group)).order_by(LivestockEvent.next_due_date.asc()).all()
@@ -2188,9 +2512,9 @@ def add_knowledge(title: str = Form(...), category: str = Form("General"), body:
     return RedirectResponse("/incidents#knowledge", status_code=303)
 
 
-def offline_help_answer(db, query: str):
+def offline_help_answer(db, query: str, plan="Existing"):
     q = (query or "").strip().lower(); words = [w[:-1] if w.endswith("s") and len(w) > 4 else w for w in q.replace("?", " ").replace(",", " ").split() if len(w) > 2]
-    if not q: return "Ask about stock, livestock health dates, inventory, incidents or lessons learned.", []
+    if not q: return "Ask about produce stock, livestock health dates or upcoming harvests.", []
     sources = []
     if any(x in q for x in ["vaccin", "deworm", "health due", "due"]):
         due = db.query(LivestockEvent).filter(LivestockEvent.next_due_date.is_not(None), LivestockEvent.next_due_date >= date.today()).order_by(LivestockEvent.next_due_date).limit(8).all()
@@ -2203,6 +2527,8 @@ def offline_help_answer(db, query: str):
             bal=produce_balance(db,c.id)
             if bal: bits.append(f"{c.label}: {bal:g}")
         if bits: return "Current produce balances: " + "; ".join(bits), ["Harvest & produce inventory"]
+    if not allowed(plan,"operations"):
+        return "No matching record in the features of your current package. Ask about recorded livestock care or produce stock.", []
     inv = db.query(InventoryItem).all()
     matches=[i for i in inv if any(w in (i.item_name+' '+i.category).lower() for w in words)]
     if matches:
@@ -2220,7 +2546,7 @@ def offline_help_answer(db, query: str):
             if kind=="Incident": lines.append(f"{obj.incident_date} {obj.title}: {obj.lessons_learned or obj.immediate_action or obj.description}")
             else: lines.append(f"{obj.title}: {obj.body}")
         return "From FiHay's local knowledge: " + " | ".join(lines), [x[1] for x in scored[:5]]
-    return "I could not find a matching FiHay record yet. Record the issue as an Incident or add an article to the Knowledge Base, then this offline assistant can retrieve it later.", []
+    return "I could not find a matching FiHay record yet. Add a farm record and try again.", []
 
 
 @app.get("/help", response_class=HTMLResponse)
@@ -2231,8 +2557,337 @@ def help_page(request: Request):
 @app.post("/help", response_class=HTMLResponse)
 def help_query(request: Request, query: str = Form(...)):
     with SessionLocal() as db:
-        answer, sources = offline_help_answer(db, query)
+        answer, sources = offline_help_answer(db, query[:1000], request.state.plan)
         return templates.TemplateResponse(request, "help.html", ctx(request, query=query, answer=answer, sources=sources))
+
+
+
+
+# -------------------- subscriptions: requests and manual activation --------------------
+@app.get("/subscription", response_class=HTMLResponse)
+def subscription_page(request: Request):
+    sub = getattr(request.state,"subscription",None)
+    with SessionLocal() as db:
+        farms = len(subscription_farm_ids(db,sub.id)) if sub else 1
+        users = len(subscription_user_ids(db,sub.id)) if sub else db.query(FarmMembership).filter_by(farm_id=request.state.farm_id,active=1).count()
+    return templates.TemplateResponse(request,"subscription.html",ctx(request,plans=PLANS,sub=sub,used_farms=farms,used_users=users,limits=subscription_limits(sub) if sub else None))
+
+
+@app.post("/subscription/request")
+def subscription_request(request: Request, plan: str = Form(...), billing: str = Form(...)):
+    if plan not in PLANS or billing not in {"monthly","annual"}:
+        raise HTTPException(400,"Choose a valid subscription and billing period.")
+    with SessionLocal() as db:
+        sub = subscription_for_farm(db,request.state.farm_id,lock=True)
+        if not sub or sub.owner_id != request.state.user.id:
+            raise HTTPException(403,"The subscription owner must submit this request; existing clients can contact FiHay to set up a plan.")
+        sub.requested_plan=plan; sub.requested_billing=billing; db.commit()
+    return RedirectResponse("/subscription",status_code=303)
+
+
+@app.get("/platform/subscriptions",response_class=HTMLResponse)
+def platform_subscriptions(request: Request):
+    if not request.state.user.is_system_admin:
+        raise HTTPException(403,"Platform administrators only.")
+    with SessionLocal() as db:
+        farms=db.query(Farm).order_by(Farm.name).all()
+        rows=[(f,subscription_for_farm(db,f.id)) for f in farms]
+    return templates.TemplateResponse(request,"platform_subscriptions.html",ctx(request,rows=rows,plans=PLANS))
+
+
+@app.post("/platform/subscriptions/{farm_id}")
+def platform_subscription_activate(farm_id:int,request:Request,plan:str=Form(...),billing:str=Form(...),payment_reference:str=Form(...),custom_farms:Optional[int]=Form(None),custom_users:Optional[int]=Form(None)):
+    if not request.state.user.is_system_admin:
+        raise HTTPException(403,"Platform administrators only.")
+    if plan not in PLANS or billing not in {"monthly","annual"} or not payment_reference.strip() or len(payment_reference)>160:
+        raise HTTPException(400,"Provide the confirmed plan, billing period and payment/reference details.")
+    if plan=="Enterprise" and (not custom_farms or not custom_users or not 1<=custom_farms<=10000 or not 1<=custom_users<=10000):
+        raise HTTPException(400,"Enterprise activation requires agreed positive farm and user limits.")
+    if plan!="Enterprise":
+        custom_farms=custom_users=None
+    with SessionLocal() as db:
+        farm=db.get(Farm,farm_id)
+        if not farm:
+            raise HTTPException(404,"Farm not found.")
+        sub=subscription_for_farm(db,farm_id,lock=True)
+        attach=sub is None
+        if not sub:
+            owner=db.query(FarmMembership).filter_by(farm_id=farm_id,role="Owner",active=1).order_by(FarmMembership.id).first()
+            if not owner: raise HTTPException(409,"Assign an owner before setting the plan.")
+            sub=db.query(Subscription).filter_by(owner_id=owner.user_id).with_for_update().first()
+            if not sub:
+                sub=Subscription(owner_id=owner.user_id,plan=plan,status="active",billing=billing,starts_on=date.today(),expires_on=date.today())
+                db.add(sub); db.flush()
+        fids=set(subscription_farm_ids(db,sub.id)) | {farm_id}
+        uids=subscription_user_ids(db,sub.id,farm_id)
+        limits={"farms":custom_farms,"users":custom_users} if plan=="Enterprise" else PLANS[plan]
+        if (limits["farms"] is not None and len(fids)>limits["farms"]) or (limits["users"] is not None and len(uids)>limits["users"]):
+            raise HTTPException(409,"Existing farms or active users exceed the requested package. Resolve allocations before changing plans.")
+        # Explicit administrative confirmation, no automatic charge.
+        today=date.today()
+        same_period=sub.status=="active" and sub.plan==plan and sub.billing==billing and sub.payment_reference==payment_reference.strip()
+        if same_period and not attach:
+            sub.custom_farms=custom_farms; sub.custom_users=custom_users; db.commit()
+            return RedirectResponse("/platform/subscriptions",status_code=303)
+        start=max(today,sub.expires_on) if sub.status=="active" and sub.plan==plan and sub.billing==billing else today
+        if not (attach and same_period):
+            sub.plan=plan; sub.billing=billing; sub.status="active"; sub.starts_on=start
+            sub.expires_on=next_period(start,12 if billing=="annual" else 1)
+            sub.payment_reference=payment_reference.strip(); sub.requested_plan=""; sub.requested_billing=""
+        sub.custom_farms=custom_farms; sub.custom_users=custom_users
+        if attach: db.add(SubscriptionFarm(farm_id=farm_id,subscription_id=sub.id))
+        db.commit()
+    return RedirectResponse("/platform/subscriptions",status_code=303)
+
+
+
+
+# -------------------- employees and acknowledged wage payments --------------------
+def get_employee(db, employee_id):
+    employee=db.query(Employee).filter(Employee.id==employee_id, Employee.farm_id==CURRENT_FARM_ID.get()).first()
+    if not employee: raise HTTPException(404,"Employee not found.")
+    return employee
+
+
+def get_wage(db,payment_id,lock=False):
+    q=db.query(WagePayment).filter(WagePayment.id==payment_id,WagePayment.farm_id==CURRENT_FARM_ID.get())
+    if lock: q=q.with_for_update()
+    row=q.first()
+    if not row: raise HTTPException(404,"Payment receipt not found.")
+    return row
+
+
+def clean_required(value,label,limit):
+    value=value.strip()
+    if not value or len(value)>limit:
+        raise HTTPException(400,f"{label} is required (maximum {limit} characters).")
+    return value
+
+
+def employee_values(code,full_name,phone,job_role,start_date,status,employment_type,notes):
+    if status not in EMPLOYMENT_STATUSES or len(phone)>50 or len(employment_type)>50 or len(notes)>2000:
+        raise HTTPException(400,"Check employee details.")
+    return dict(employee_code=clean_required(code,"Employee code",40),full_name=clean_required(full_name,"Employee name",160),
+                phone=phone.strip(),job_role=clean_required(job_role,"Job role",120),start_date=start_date,
+                status=status,employment_type=employment_type.strip(),notes=notes.strip())
+
+
+@app.get("/employees",response_class=HTMLResponse)
+def employees_page(request:Request):
+    require_employee_manager(request)
+    with SessionLocal() as db:
+        employees=db.query(Employee).filter_by(farm_id=request.state.farm_id).order_by(Employee.full_name).all()
+        active=sum(e.status!="Inactive" for e in employees)
+        tasks=db.query(EmployeeTask).filter(EmployeeTask.farm_id==request.state.farm_id,EmployeeTask.status.in_(["Assigned","In progress"])).count()
+        signed=0; pending=0
+        if allowed(request.state.plan,"wages"):
+            signed=db.query(func.coalesce(func.sum(WagePayment.amount_cents),0)).filter(WagePayment.farm_id==request.state.farm_id,WagePayment.signed_at.is_not(None)).scalar()
+            pending=db.query(WagePayment).filter(WagePayment.farm_id==request.state.farm_id,WagePayment.signed_at.is_(None),WagePayment.voided_at.is_(None)).count()
+        return templates.TemplateResponse(request,"employees.html",ctx(request,employees=employees,active=active,tasks=tasks,signed_cents=signed,pending=pending,today=date.today().isoformat(),statuses=EMPLOYMENT_STATUSES))
+
+
+@app.post("/employees")
+def employee_create(request:Request,employee_code:str=Form(...),full_name:str=Form(...),phone:str=Form(""),
+                    job_role:str=Form(...),start_date:date=Form(...),status:str=Form("Active"),
+                    employment_type:str=Form(""),notes:str=Form("")):
+    require_employee_manager(request)
+    values=employee_values(employee_code,full_name,phone,job_role,start_date,status,employment_type,notes)
+    with SessionLocal() as db:
+        new=Employee(farm_id=request.state.farm_id,**values)
+        db.add(new)
+        try: db.commit()
+        except IntegrityError: raise HTTPException(409,"Employee code already exists for this farm.")
+        employee_id=new.id
+    return RedirectResponse(f"/employees/{employee_id}",status_code=303)
+
+
+
+@app.get("/employees/overview",response_class=HTMLResponse)
+def employees_overview(request:Request):
+    require_employee_manager(request,"wages")
+    if request.state.plan!="Enterprise":
+        raise HTTPException(403,"Multi-farm workforce oversight requires Enterprise.")
+    with SessionLocal() as db:
+        sub=subscription_for_farm(db,request.state.farm_id)
+        if not sub: raise HTTPException(404,"Subscription not found.")
+        fids=subscription_farm_ids(db,sub.id)
+        if not request.state.user.is_system_admin:
+            permitted={row[0] for row in db.query(FarmMembership.farm_id).filter(FarmMembership.farm_id.in_(fids),
+                          FarmMembership.user_id==request.state.user.id,FarmMembership.active==1,FarmMembership.role.in_(["Owner","Manager"])).all()}
+            fids=[fid for fid in fids if fid in permitted]
+        rows=[]
+        for fid in fids:
+            farm=db.get(Farm,fid)
+            # Explicit subscription + membership scoped aggregates; no individual salary or signature leaves its farm.
+            count=db.query(func.count(Employee.id)).filter(Employee.farm_id==fid,Employee.status!="Inactive").execution_options(skip_tenant_filter=True).scalar()
+            tasks=db.query(func.count(EmployeeTask.id)).filter(EmployeeTask.farm_id==fid,EmployeeTask.status.in_(["Assigned","In progress"])).execution_options(skip_tenant_filter=True).scalar()
+            cents=db.query(func.coalesce(func.sum(WagePayment.amount_cents),0)).filter(WagePayment.farm_id==fid,WagePayment.signed_at.is_not(None)).execution_options(skip_tenant_filter=True).scalar()
+            rows.append((farm,count,tasks,cents))
+        return templates.TemplateResponse(request,"employees_overview.html",ctx(request,rows=rows))
+
+
+@app.get("/employees/{employee_id:int}",response_class=HTMLResponse)
+def employee_detail(employee_id:int,request:Request):
+    require_employee_manager(request)
+    with SessionLocal() as db:
+        employee=get_employee(db,employee_id)
+        tasks=db.query(EmployeeTask).filter_by(employee_id=employee.id,farm_id=request.state.farm_id).order_by(EmployeeTask.due_date.desc()).all()
+        attendance=[]; wages=[]
+        if allowed(request.state.plan,"wages"):
+            attendance=db.query(AttendanceEntry).filter_by(employee_id=employee.id,farm_id=request.state.farm_id).order_by(AttendanceEntry.work_date.desc()).all()
+            wages=db.query(WagePayment).filter_by(employee_id=employee.id,farm_id=request.state.farm_id).order_by(WagePayment.payment_date.desc(),WagePayment.id.desc()).all()
+        return templates.TemplateResponse(request,"employee_detail.html",ctx(request,employee=employee,tasks=tasks,attendance=attendance,wages=wages,
+                    today=date.today().isoformat(),statuses=EMPLOYMENT_STATUSES,task_statuses=TASK_STATUSES,methods=PAYMENT_METHODS,
+                    receipt_reference=uuid4().hex,paid_cents=sum(w.amount_cents for w in wages if w.signed_at),hours=sum(a.minutes for a in attendance)/60))
+
+
+@app.post("/employees/{employee_id:int}/edit")
+def employee_edit(employee_id:int,request:Request,employee_code:str=Form(...),full_name:str=Form(...),phone:str=Form(""),
+                    job_role:str=Form(...),start_date:date=Form(...),status:str=Form("Active"),
+                    employment_type:str=Form(""),notes:str=Form("")):
+    require_employee_manager(request)
+    values=employee_values(employee_code,full_name,phone,job_role,start_date,status,employment_type,notes)
+    with SessionLocal() as db:
+        employee=get_employee(db,employee_id)
+        for k,v in values.items(): setattr(employee,k,v)
+        try: db.commit()
+        except IntegrityError: raise HTTPException(409,"Employee code already exists for this farm.")
+    return RedirectResponse(f"/employees/{employee_id}",status_code=303)
+
+
+@app.post("/employees/{employee_id:int}/tasks")
+def employee_task_create(employee_id:int,request:Request,title:str=Form(...),due_date:date=Form(...),notes:str=Form("")):
+    require_employee_manager(request)
+    if len(notes)>2000:raise HTTPException(400,"Task notes too long.")
+    with SessionLocal() as db:
+        employee=get_employee(db,employee_id)
+        if employee.status=="Inactive":raise HTTPException(409,"Reactivate this employee before assigning tasks.")
+        db.add(EmployeeTask(farm_id=employee.farm_id,employee_id=employee.id,title=clean_required(title,"Task",200),due_date=due_date,notes=notes))
+        db.commit()
+    return RedirectResponse(f"/employees/{employee_id}",status_code=303)
+
+
+@app.post("/employees/{employee_id:int}/tasks/{task_id:int}/status")
+def employee_task_status(employee_id:int,task_id:int,request:Request,status:str=Form(...)):
+    require_employee_manager(request)
+    if status not in TASK_STATUSES: raise HTTPException(400,"Invalid task status.")
+    with SessionLocal() as db:
+        employee=get_employee(db,employee_id)
+        task=db.query(EmployeeTask).filter_by(id=task_id,employee_id=employee_id,farm_id=employee.farm_id).first()
+        if not task:raise HTTPException(404,"Task not found.")
+        task.status=status;db.commit()
+    return RedirectResponse(f"/employees/{employee_id}",status_code=303)
+
+
+@app.post("/employees/{employee_id:int}/attendance")
+def employee_attendance(employee_id:int,request:Request,work_date:date=Form(...),minutes:int=Form(...),status:str=Form(...),notes:str=Form("")):
+    require_employee_manager(request,"wages")
+    if status not in {"Present","Absent","Leave"} or not 0<=minutes<=1440 or (status!="Present" and minutes!=0) or (status=="Present" and minutes==0) or work_date>date.today() or len(notes)>2000:
+        raise HTTPException(400,"Provide a valid attendance date, status and minutes worked.")
+    with SessionLocal() as db:
+        employee=get_employee(db,employee_id)
+        if work_date<employee.start_date: raise HTTPException(400,"Attendance cannot precede the employment start date.")
+        if employee.status=="Inactive":raise HTTPException(409,"Reactivate this employee before recording attendance.")
+        row=db.query(AttendanceEntry).filter_by(employee_id=employee.id,farm_id=employee.farm_id,work_date=work_date).first()
+        if not row:
+            row=AttendanceEntry(employee_id=employee.id,farm_id=employee.farm_id,work_date=work_date)
+            db.add(row)
+        row.minutes=minutes;row.status=status;row.notes=notes
+        try: db.commit()
+        except IntegrityError: raise HTTPException(409,"Attendance already exists; refresh and try again.")
+    return RedirectResponse(f"/employees/{employee_id}",status_code=303)
+
+
+@app.post("/employees/{employee_id:int}/wages")
+def wage_create(employee_id:int,request:Request,receipt_reference:str=Form(...),period_start:date=Form(...),period_end:date=Form(...),
+                payment_date:date=Form(...),amount:str=Form(...),method:str=Form(...),payment_reference:str=Form("")):
+    require_employee_manager(request,"wages")
+    try: cents=cents_from_amount(amount)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+    if not re.fullmatch(r"[a-f0-9]{32}",receipt_reference) or period_start>period_end or payment_date>date.today() or method not in PAYMENT_METHODS or len(payment_reference)>120:
+        raise HTTPException(400,"Check the pay period, payment date, payment method and receipt reference.")
+    with SessionLocal() as db:
+        employee=get_employee(db,employee_id)
+        prior=db.query(WagePayment).filter_by(farm_id=employee.farm_id,receipt_reference=receipt_reference).first()
+        if prior:
+            if (prior.employee_id,prior.period_start,prior.period_end,prior.payment_date,prior.amount_cents,prior.method,prior.payment_reference)!=(employee_id,period_start,period_end,payment_date,cents,method,payment_reference.strip()):
+                raise HTTPException(409,"Receipt reference already exists with different details.")
+            return RedirectResponse(f"/employees/wages/{prior.id}",status_code=303)
+        if period_start<employee.start_date:raise HTTPException(400,"Pay period cannot precede the employment start date.")
+        row=WagePayment(farm_id=employee.farm_id,employee_id=employee.id,employee_name=employee.full_name,receipt_reference=receipt_reference,
+                        period_start=period_start,period_end=period_end,payment_date=payment_date,amount_cents=cents,method=method,
+                        payment_reference=payment_reference.strip(),created_by=request.state.user.id,approval_required=int(request.state.plan=="Enterprise"))
+        db.add(row)
+        try:db.commit()
+        except IntegrityError:raise HTTPException(409,"Duplicate payment request. Refresh the register.")
+        return RedirectResponse(f"/employees/wages/{row.id}",status_code=303)
+
+
+@app.get("/employees/wages/{payment_id:int}",response_class=HTMLResponse)
+def wage_receipt(payment_id:int,request:Request):
+    require_employee_manager(request,"wages")
+    with SessionLocal() as db:
+        wage=get_wage(db,payment_id)
+        return templates.TemplateResponse(request,"wage_receipt.html",ctx(request,wage=wage,signature_lines=signature_polylines(wage.signature) if wage.signed_at else []))
+
+
+@app.post("/employees/wages/{payment_id:int}/approve")
+def wage_approve(payment_id:int,request:Request):
+    require_employee_manager(request,"wages")
+    if request.state.role not in {"Owner","Platform Admin"}:raise HTTPException(403,"Owner approval is required.")
+    with SessionLocal() as db:
+        wage=get_wage(db,payment_id,True)
+        if not wage.approval_required or wage.approved_at or wage.signed_at or wage.voided_at:
+            raise HTTPException(409,"This receipt cannot be approved.")
+        wage.approved_at=datetime.utcnow();wage.approved_by=request.state.user.id;db.commit()
+    return RedirectResponse(f"/employees/wages/{payment_id}",status_code=303)
+
+
+@app.post("/employees/wages/{payment_id:int}/sign")
+def wage_sign(payment_id:int,request:Request,signer_name:str=Form(...),signature:str=Form(...),acknowledge:str=Form("")):
+    require_employee_manager(request,"wages")
+    signer_name=clean_required(signer_name,"Worker name",160)
+    if acknowledge!="yes":raise HTTPException(400,"The worker must confirm that the displayed wages were received.")
+    try: validated=signature_from_json(signature)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+    with SessionLocal() as db:
+        wage=get_wage(db,payment_id,True)
+        if wage.signed_at or wage.voided_at or (wage.approval_required and not wage.approved_at):
+            raise HTTPException(409,"The receipt is already signed, voided, or awaiting approval.")
+        if " ".join(signer_name.casefold().split())!=" ".join(wage.employee_name.casefold().split()):
+            raise HTTPException(400,"The signer name must match the employee recorded on this receipt.")
+        updated=db.query(WagePayment).filter(WagePayment.id==payment_id,WagePayment.farm_id==request.state.farm_id,WagePayment.signed_at.is_(None),WagePayment.voided_at.is_(None)).update(
+            {WagePayment.signer_name:signer_name,WagePayment.signature:validated,WagePayment.signed_at:datetime.utcnow(),WagePayment.witnessed_by:request.state.user.id},synchronize_session=False)
+        if updated!=1:raise HTTPException(409,"Receipt changed before signing. Refresh the page.")
+        db.commit()
+    return RedirectResponse(f"/employees/wages/{payment_id}",status_code=303)
+
+
+@app.post("/employees/wages/{payment_id:int}/void")
+def wage_void(payment_id:int,request:Request,reason:str=Form(...)):
+    require_employee_manager(request,"wages")
+    if request.state.role not in {"Owner","Platform Admin"}:raise HTTPException(403,"Only the Owner can void an unsigned receipt.")
+    reason=clean_required(reason,"Reason",200)
+    with SessionLocal() as db:
+        wage=get_wage(db,payment_id,True)
+        if wage.signed_at or wage.voided_at:raise HTTPException(409,"Only unsigned receipts can be voided.")
+        changed=db.query(WagePayment).filter(WagePayment.id==payment_id,WagePayment.farm_id==request.state.farm_id,WagePayment.signed_at.is_(None),WagePayment.voided_at.is_(None)).update(
+            {WagePayment.voided_at:datetime.utcnow(),WagePayment.void_reason:reason,WagePayment.voided_by:request.state.user.id},synchronize_session=False)
+        if changed!=1:raise HTTPException(409,"Receipt changed. Refresh the page.")
+        db.commit()
+    return RedirectResponse(f"/employees/wages/{payment_id}",status_code=303)
+
+
+@app.get("/employees/labour.csv")
+def labour_export(request:Request):
+    require_employee_manager(request,"wages")
+    with SessionLocal() as db:
+        rows=db.query(WagePayment).filter(WagePayment.farm_id==request.state.farm_id).order_by(WagePayment.payment_date.desc()).all()
+        out=io.StringIO(); writer=csv.writer(out)
+        writer.writerow(["Employee","Pay period start","Pay period end","Payment date","Amount (BWP)","Payment method","Reference","Status","Acknowledged UTC"])
+        for w in rows:
+            writer.writerow([csv_safe(w.employee_name),w.period_start,w.period_end,w.payment_date,f"{w.amount_cents/100:.2f}",w.method,csv_safe(w.receipt_reference),w.state,w.signed_at.isoformat() if w.signed_at else ""])
+        return Response(out.getvalue(),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=fihay-labour-payments.csv","Cache-Control":"private, no-store"})
 
 
 
@@ -2252,20 +2907,29 @@ def add_farm_user(request: Request, full_name: str = Form(""), email: str = Form
                   temporary_password: str = Form("")):
     farm_id = CURRENT_FARM_ID.get()
     allowed_roles = {"Owner", "Manager", "Field Officer", "Viewer"}
-    role = role if role in allowed_roles else "Field Officer"
+    if role not in allowed_roles:
+        raise HTTPException(status_code=400, detail="Invalid farm role.")
+    actor = getattr(request.state, "role", "")
+    if not can_manage_membership(actor, None, role):
+        raise HTTPException(status_code=403, detail="Only an Owner can assign elevated roles.")
     email_n = _normalise_email(email)
     with SessionLocal() as db:
         user = db.query(User).filter(User.email == email_n).first()
         if not user:
-            if len(temporary_password) < 8:
+            if not 8 <= len(temporary_password) <= 128:
                 rows = db.query(FarmMembership, User).join(User, User.id == FarmMembership.user_id).filter(
                     FarmMembership.farm_id == farm_id, FarmMembership.active == 1).all()
                 return templates.TemplateResponse(request, "farm_users.html", ctx(request, rows=rows,
                     error="For a new user, provide a temporary password of at least 8 characters."), status_code=400)
             user = User(email=email_n, full_name=full_name.strip(), password_hash=hash_password(temporary_password), active=1)
             db.add(user); db.flush()
+        require_subscription_member_capacity(db,farm_id,user.id)
         membership = db.query(FarmMembership).filter(FarmMembership.user_id == user.id, FarmMembership.farm_id == farm_id).first()
         if membership:
+            if not can_manage_membership(actor, membership.role, role) or membership.user_id == request.state.user.id:
+                raise HTTPException(status_code=403, detail="Cannot modify this membership.")
+            if membership.role == "Owner" and role != "Owner":
+                raise HTTPException(status_code=403, detail="Owner changes require FiHay support.")
             membership.role = role; membership.active = 1
         else:
             db.add(FarmMembership(user_id=user.id, farm_id=farm_id, role=role, active=1))
@@ -2274,12 +2938,16 @@ def add_farm_user(request: Request, full_name: str = Form(""), email: str = Form
 
 
 @app.post("/admin/users/{membership_id}/role")
-def update_farm_user_role(membership_id: int, role: str = Form(...)):
+def update_farm_user_role(membership_id: int, request: Request, role: str = Form(...)):
     farm_id = CURRENT_FARM_ID.get()
     allowed_roles = {"Owner", "Manager", "Field Officer", "Viewer"}
     with SessionLocal() as db:
         m = db.query(FarmMembership).filter(FarmMembership.id == membership_id, FarmMembership.farm_id == farm_id).first()
         if m and role in allowed_roles:
+            if not can_manage_membership(request.state.role, m.role, role) or m.user_id == request.state.user.id:
+                raise HTTPException(status_code=403, detail="Cannot modify this membership.")
+            if m.role == "Owner" and role != "Owner":
+                raise HTTPException(status_code=403, detail="Owner changes require FiHay support.")
             m.role = role; db.commit()
     return RedirectResponse("/admin/users", status_code=303)
 
@@ -2290,6 +2958,8 @@ def deactivate_farm_user(membership_id: int, request: Request):
     with SessionLocal() as db:
         m = db.query(FarmMembership).filter(FarmMembership.id == membership_id, FarmMembership.farm_id == farm_id).first()
         if m and m.user_id != getattr(request.state, "user", None).id:
+            if not can_manage_membership(request.state.role, m.role) or m.role == "Owner":
+                raise HTTPException(status_code=403, detail="Cannot deactivate this membership; contact FiHay support.")
             m.active = 0; db.commit()
     return RedirectResponse("/admin/users", status_code=303)
 
@@ -2347,10 +3017,14 @@ def update_farm(name: str = Form(...), location: str = Form(""), total_area_ha: 
 
 
 @app.get("/admin/backup")
-def download_backup():
+def download_backup(request: Request):
+    if request.state.role not in {"Owner", "Platform Admin"}:
+        raise HTTPException(status_code=403, detail="Only an Owner can export full farm backups.")
     farm_id = CURRENT_FARM_ID.get()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = BACKUPS_DIR / f"FiHay_FRMS_farm_{farm_id}_backup_{stamp}.zip"
+    display_name = f"FiHay_FRMS_farm_{farm_id}_backup_{stamp}.zip"
+    with tempfile.NamedTemporaryFile(prefix="fihay-backup-", suffix=".zip", dir=BACKUPS_DIR, delete=False) as tmp:
+        out = Path(tmp.name)
 
     def serialise(obj):
         data = {}
@@ -2378,7 +3052,8 @@ def download_backup():
             f = INCIDENTS_DIR / Path(incident.attachment_filename).name
             if f.exists():
                 z.write(f, arcname=f"uploads/incidents/{f.name}")
-    return FileResponse(out, media_type="application/zip", filename=out.name)
+    return FileResponse(out, media_type="application/zip", filename=display_name,
+                        background=BackgroundTask(out.unlink, missing_ok=True))
 
 
 # PWA assets. The service worker lives at the site root so it can cache every module.

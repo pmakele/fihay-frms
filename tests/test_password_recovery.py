@@ -17,7 +17,7 @@ os.environ["ALLOW_REGISTRATION"] = "1"
 for k in ("ADMIN_EMAIL", "ADMIN_PASSWORD", "SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "MAIL_PROVIDER", "BREVO_API_KEY", "BREVO_FROM_EMAIL"):
     os.environ.pop(k, None)
 
-from fastapi.testclient import TestClient
+from secure_test_client import SecureTestClient as TestClient
 from app import app, SessionLocal, PasswordResetToken, User, Farm, FarmMembership
 from password_recovery import token_digest, credential_version, recovery_url, mail_configured, send_email
 

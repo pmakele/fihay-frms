@@ -1,13 +1,13 @@
-# FiHay Farm Record Management System — v2.0 Hosted Pilot
+# FiHay Farm Manager
 
-FiHay FRMS v2.0 is the hosted, multi-farm pilot architecture. It keeps the farm-management features from v1.0 and adds secure logins, separate farm workspaces, role-based access, PostgreSQL support, persistent hosted uploads, and a PWA/offline queue for field use.
+FiHay Farm Manager is a hosted, multi-farm agricultural management application. It keeps the farm-management features from v1.0 and adds secure logins, separate farm workspaces, role-based access, PostgreSQL support, persistent hosted uploads, and a PWA/offline queue for field use.
 
 ## What is included
 
 - Farmer registration and login
 - Separate farm workspaces with tenant isolation
 - Roles: Owner, Manager, Field Officer, Viewer
-- Optional platform administrator for pilot support
+- Optional platform administrator for client support and subscription administration
 - Farm and plot records
 - Crop cycles with duration and automatic expected harvest date
 - Weekly crop updates
@@ -22,7 +22,7 @@ FiHay FRMS v2.0 is the hosted, multi-farm pilot architecture. It keeps the farm-
 - Water sources
 - Farm inventory for durable tools and consumables
 - Incidents, attachments, lessons learned and knowledge base
-- Local farm-record AI Help/search
+- Rule-based farm-record help and search
 - Master data administration
 - Farm user administration
 - Farm-only backup export
@@ -35,14 +35,14 @@ Production hosting uses `DATABASE_URL` and is intended for PostgreSQL. If `DATAB
 
 ## File storage
 
-Receipt and incident files are stored under `DATA_DIR/uploads`. On a hosted service this path must be persistent. The included Render blueprint mounts a persistent disk at `/var/data`.
+Receipt and incident files are stored under `DATA_DIR/uploads`. On a hosted service this path must be persistent. Use durable storage in production; a temporary Render filesystem does not preserve uploads across restarts.
 
 ## Important offline behaviour
 
 The hosted application is online-first with offline field support:
 
-1. When connected, visited screens are cached on the farmer's device.
-2. If connectivity drops while a farmer is using a cached screen, text-only form submissions can be queued in IndexedDB.
+1. Open a record form while connected. Only static assets are cached; private pages are not cached.
+2. If connectivity drops while a farmer is using an already-open form, text-only form submissions can be queued in IndexedDB.
 3. When connectivity returns, the queued record is sent only if the same user is signed into the same farm workspace.
 4. Files such as receipt photos are not queued offline. Save the text record first and attach the file after reconnecting.
 
@@ -63,29 +63,44 @@ Local development defaults to SQLite and a development session secret. Do not us
 - `DATABASE_URL` — PostgreSQL connection string
 - `SECRET_KEY` — strong random session-signing secret
 - `COOKIE_SECURE=1` — use secure HTTPS cookies
-- `ALLOW_REGISTRATION=1` — allow farmer self-registration; set to `0` after pilot accounts are created if desired
+- `ALLOW_REGISTRATION=1` — allow farmer self-registration; set to `0` to restrict self-registration
 - `DATA_DIR=/var/data` — persistent data/upload directory
 - `ADMIN_EMAIL` — optional platform administrator email
 - `ADMIN_PASSWORD` — optional platform administrator password
 - `ADMIN_NAME` — optional platform administrator display name
 
-## Pilot access model
+## Access model
 
-A self-registering farmer becomes the Owner of their farm workspace. Owners and Managers can manage master data and farm users. Field Officers can enter operational records. Viewers can read records but cannot submit changes. A platform administrator can switch into pilot farms for support.
+A self-registering farmer becomes the Owner of their farm workspace. Owners and Managers can manage master data and farm users. Field Officers can enter operational records. Viewers can read records but cannot submit changes. A platform administrator can switch into client farms for support.
 
 ## Deployment
 
-See `DEPLOY_RENDER.md` for the included Render deployment path. The app also includes a Dockerfile and can be deployed to other Docker-capable platforms with PostgreSQL and persistent file storage.
+See `render.yaml` for the Render deployment configuration. The app also includes a Dockerfile and can be deployed to other Docker-capable platforms with PostgreSQL and persistent file storage.
 
-## Pilot limitation
+## Production safeguards and roadmap
 
-This is suitable for a small, controlled farmer pilot. Before a large BAM-wide rollout, add production-grade migration tooling, email verification/password reset, formal audit logging, automated restore testing, privacy/consent policy, and a clear policy on which aggregated farm data BAM can see.
+Deploy with HTTPS, a strong session secret, configured email recovery and a durable data/upload storage policy. Application-level farm isolation, role checks, CSRF protection, login/reset throttling and password hashing are tested. Formal audit logging, MFA, database-level isolation, managed attachment storage and regular backup/restore exercises remain further production-hardening tasks.
+
+## Subscription and workforce management
+
+- Lite: P75/month or P720/year, one farm and one account.
+- Standard: P150/month or P1,440/year, one farm and three accounts.
+- Professional: P350/month or P3,360/year, three farms and five unique accounts.
+- Enterprise: P750/month or P7,200/year, explicitly agreed farm and account limits.
+- New farm owners receive a one-calendar-month Professional trial. Expired subscriptions retain entitled record access but cannot create or modify operating records until renewed. Existing farms retain access until a platform administrator assigns their plan.
+- Clients request a plan on the subscription page; administrators verify the agreement/payment and activate or renew it manually. No automatic debit or payment gateway is provided.
+- Standard adds employee profiles and tasks; Professional adds attendance, wage history, labour totals and printable signed receipts. Enterprise adds cross-farm workforce totals and owner approval before acknowledgement.
+- An employee confirms the payment details and signs on a touch or mouse canvas using the manager's device. The recorded name, signature, receipt number, witness and timestamp are retained; signed receipts cannot be changed through the app. This is acknowledgement evidence, not an independently authenticated electronic identity.
+- A wage receipt records payment already made; it does not transfer money, process statutory deductions or automatically post a farm expense. Avoid double-counting wages in finance entries.
+- Sensitive workforce and billing forms require a connection. All packages support the existing offline queue for eligible open operational text forms. Files, private navigation and signature capture require connectivity.
+- Advanced conversational AI, forecasts and deeper AI explanations remain planned. Current help uses rules and farm records.
+- Startup creates additive subscription and workforce tables. Existing records are preserved; exercise upgrades on a non-production database before releasing.
 
 ## Premium management dashboard (December 2026)
 
 The hosted app now includes a responsive management workspace, a 3/6/12-month financial overview, crop schedule and livestock/inventory reminders, and a finance-readiness report at `/reports`. CSV export and browser print/PDF use the selected farm and reporting period. The report is a management record summary rather than an audited statement: recorded payments are attributed to their original sale dates because there is no separate payment-date ledger.
 
-No database migration is needed. Keep the existing Render `DATABASE_URL` pointing to the configured Neon database. No Render environment variables are changed by this release.
+Keep the existing Render `DATABASE_URL` pointing to the configured Neon database. No Render environment variables are changed by this release.
 
 For shared-device privacy, the service worker caches only static assets, not authenticated farm records. Text-only record entry still queues from forms already opened online; navigation to another private page requires connectivity.
 
