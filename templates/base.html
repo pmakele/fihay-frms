@@ -7,7 +7,7 @@
   <title>{% block title %}FiHay Farm Manager{% endblock %}</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/static/style.css">
-  <link rel="stylesheet" href="/static/premium.css?v=3">
+  <link rel="stylesheet" href="/static/premium.css?v=4">
 </head>
 <body>
 <div id="offlineBanner" class="offline-banner" hidden>Offline mode: records without file attachments will be queued and sent when the farm server is reachable again.</div>
@@ -28,7 +28,7 @@
       <div class="nav-caption">Business</div>
       {{ navlink("/sales", "Sales", "↗") }}
       {{ navlink("/expenses", "Expenses", "↘") }}
-      {% if features.reports %}{{ navlink("/reports", "Finance readiness", "▤") }}{% endif %}
+      {% if features.reports %}{{ navlink("/reports", "Reports centre", "▤") }}{% endif %}
       {% if features.operations %}{{ navlink("/inventory", "Inventory", "▣") }}
       {{ navlink("/water", "Water resources", "≈") }}
       {{ navlink("/incidents", "Incidents", "!") }}{% endif %}
@@ -63,7 +63,7 @@ function bindHarvestCalc(formId){
   function calc(){if(!plant?.value||!dur?.value){if(out)out.value='';if(raw)raw.textContent='—';return;} const d=new Date(plant.value+'T00:00:00');d.setDate(d.getDate()+parseInt(dur.value||'0',10)); const iso=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');if(out)out.value=iso;if(raw)raw.textContent=d.toLocaleDateString('en-GB');}
   plant?.addEventListener('change',calc);dur?.addEventListener('input',calc);calc();
 }
-function bindLivestockEventForm(formId){const f=document.getElementById(formId);if(!f)return;const type=f.querySelector('[name="event_type"]');const sections=f.querySelectorAll('[data-event-section]');function refresh(){const v=type.value;sections.forEach(s=>{const allowed=(s.dataset.eventSection||'').split('|');s.style.display=allowed.includes(v)?'block':'none';});}type?.addEventListener('change',refresh);refresh();}
+function bindLivestockEventForm(formId){const f=document.getElementById(formId);if(!f)return;const type=f.querySelector('[name="event_type"]');const sections=f.querySelectorAll('[data-event-section]');function refresh(){const v=type.value;sections.forEach(s=>{const allowed=(s.dataset.eventSection||'').split('|');const show=allowed.includes(v);s.style.display=show?'block':'none';s.querySelectorAll('input,select,textarea').forEach(el=>el.disabled=!show);});}type?.addEventListener('change',refresh);refresh();}
 function bindSaleType(formId){const f=document.getElementById(formId);if(!f)return;const t=f.querySelector('[name="sale_type"]');const crop=f.querySelector('[data-sale-crop]');const live=f.querySelectorAll('[data-sale-livestock]');function r(){if(crop)crop.style.display=t.value==='Crop'?'block':'none';live.forEach(el=>el.style.display=t.value==='Livestock'?'block':'none');}t?.addEventListener('change',r);r();}
 </script>
 {% block scripts %}{% endblock %}

@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block title %}{{ report.title }} · FiHay{% endblock %}{% block content %}<style>@media print{@page {size:A4 landscape;margin:12mm}.report-table table{width:100%;table-layout:fixed}.report-table th,.report-table td{white-space:normal;overflow-wrap:anywhere}.card:has(.report-table){break-inside:auto}}</style>
+<div class="overview-head"><div><p class="eyebrow">{{ report.category }}</p><h1>{{ report.title }}</h1><p class="muted">{{ current_farm.name }} · {{ 'Selected date range' if report.date_field else 'Current register snapshot' }}</p></div><div class="head-actions no-print"><a class="btn-secondary" href="/reports#report-library">All reports</a><a class="btn-secondary" href="?format=csv&start={{ start }}&end={{ end }}{% if group_id %}&group_id={{group_id}}{% endif %}">Export CSV</a><button type="button" onclick="window.print()">Print / save PDF</button></div></div>
+<section class="card no-print"><form class="formgrid cols3" method="get">
+{% if report.date_field %}<label>From<input type="date" name="start" value="{{ start }}" required></label><label>To<input type="date" name="end" value="{{ end }}" required></label>{% endif %}
+{% if groups %}<label>Group<select name="group_id"><option value="">All groups</option>{% for g in groups %}<option value="{{g.id}}" {% if group_id==g.id %}selected{% endif %}>{{g.batch_name}} ({{g.species}})</option>{% endfor %}</select></label>{% endif %}
+{% if report.date_field or groups %}<div class="form-actions"><button>Apply filters</button></div>{% endif %}
+</form></section>
+<section class="card"><div class="section-title"><h2>{{ rows|length }} recorded {{ 'row' if rows|length==1 else 'rows' }}</h2><span class="tag">{{ start ~ ' to ' ~ end if report.date_field else 'Current snapshot' }}</span></div>
+{% if report.description %}<p class="muted">{{ report.description }}</p>{% endif %}
+{% if rows %}<div class="tablewrap report-table"><table><thead><tr>{% for h in headings %}<th>{{h}}</th>{% endfor %}</tr></thead><tbody>{% for row in rows %}<tr>{% for v in row %}<td>{% if v is none or v=='' %}—{% elif v is number %}{{ '%g'|format(v) }}{% else %}{{v}}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>{% else %}<p class="empty">No records match these filters. Add records in the relevant farm module or adjust the period.</p>{% endif %}</section>
+<p class="muted">Based on entered farm records. Review completeness before sharing externally.</p>
+{% endblock %}

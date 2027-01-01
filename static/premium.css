@@ -11,3 +11,19 @@ h1{font-size:clamp(27px,3vw,37px);line-height:1.13;letter-spacing:-.9px;margin-b
 
 .container>section.card+section.card{margin-top:16px}
 .auth-recovery{justify-self:end;color:var(--green);font-size:13px;font-weight:700;text-decoration:underline}.auth-form .warning,.auth-form .success{margin:0}.auth-card .warning,.auth-card .success{margin-bottom:12px}
+
+/* Animal production workflow and reporting */
+.section-tabs {display:flex;gap:6px;flex-wrap:wrap;margin:18px 0 22px;border-bottom:1px solid #d9e3db;padding-bottom:8px}
+.section-tabs a {padding:10px 14px;border-radius:8px;font-weight:650;color:#375647;text-decoration:none}
+.section-tabs a.selected {background:#174c37;color:white}
+.workflow-actions,.report-library {display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.workflow-actions form,.report-category {display:flex;flex-direction:column;gap:8px;padding:16px;border:1px solid #dbe5dc;border-radius:12px;background:#f7faf7}
+.workflow-actions form small {color:#587263;min-height:2.4em}
+.workflow-actions form label {display:block}
+.workflow-actions form button {margin-top:auto}
+.report-category h3 {font-size:1rem;margin:0 0 4px;color:#244e3b}
+.report-link {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-top:1px solid #dde6de;text-decoration:none;line-height:1.25}
+.report-link:hover {text-decoration:underline}
+.report-table td {white-space:normal;min-width:105px;max-width:350px;overflow-wrap:anywhere}
+.report-table th {white-space:normal;min-width:105px}
+@media print {.report-table {overflow:visible}.report-table table {font-size:9px;width:100%}.report-table td,.report-table th {min-width:0;max-width:none;overflow-wrap:anywhere}.report-library,.workflow-actions,.section-tabs {display:none}}
